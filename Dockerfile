@@ -44,8 +44,12 @@ RUN curl -fsSL https://deb.nodesource.com/setup_24.x -o /tmp/nodesource_setup.sh
     apt-get clean && \
     rm -rf /var/lib/apt/lists/* /tmp/nodesource_setup.sh
 
+# runpodctl is pinned: cli.runpod.net installs the newest release, which can ship without binaries
+ARG RUNPODCTL_VERSION=v3.1.1
 RUN curl -fsSL https://rclone.org/install.sh | bash && \
-    wget -qO- cli.runpod.net | bash && \
+    curl -fsSL -o /usr/local/bin/runpodctl \
+        "https://github.com/runpod/runpodctl/releases/download/${RUNPODCTL_VERSION}/runpodctl-linux-amd64" && \
+    chmod +x /usr/local/bin/runpodctl && \
     rclone version && runpodctl version
 
 COPY aitk.py /opt/aitk/aitk.py
