@@ -6,18 +6,35 @@ set -e
 AITK=/opt/aitk/aitk.py
 
 setup_ssh() {
-    if [[ $PUBLIC_KEY ]]; then
-        echo "Setting up SSH..."
-        mkdir -p ~/.ssh
+    echo "Setting up SSH..."
+    mkdir -p ~/.ssh /run/sshd
+    chmod 700 ~/.ssh
+    if [[ -n "$PUBLIC_KEY" ]]; then
         echo "$PUBLIC_KEY" >> ~/.ssh/authorized_keys
-        chmod 700 -R ~/.ssh
-        ssh-keygen -A
-        service ssh start
-        echo "SSH host keys:"
-        for key in /etc/ssh/*.pub; do
-            ssh-keygen -lf "$key"
-        done
+    else
+        echo "PUBLIC_KEY is empty: add an SSH key in RunPod settings, or keys in ~/.ssh/authorized_keys on the volume"
     fi
+    touch ~/.ssh/authorized_keys
+    chmod 600 ~/.ssh/authorized_keys
+    ssh-keygen -A
+    cat > /etc/ssh/sshd_config.d/aitk.conf <<'EOF'
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+EOF
+    /usr/sbin/sshd -t
+    (
+        while true; do
+            /usr/sbin/sshd -D -e || true
+            echo "sshd exited, restarting in 2s"
+            sleep 2
+        done
+    ) &
+    echo "SSH host keys:"
+    for key in /etc/ssh/ssh_host_*_key.pub; do
+        ssh-keygen -lf "$key"
+    done
 }
 
 export_env_vars() {
