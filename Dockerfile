@@ -1,0 +1,77 @@
+# syntax=docker/dockerfile:1
+# RunPod-style AI Toolkit image. Self-contained: build context is this folder,
+# the toolkit source is fetched from git. Use build.sh.
+# Host requirement: NVIDIA driver >= 580 (CUDA 13).
+FROM nvidia/cuda:13.0.3-runtime-ubuntu24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    TORCH_CUDA_ARCH_LIST="8.0 8.6 8.9 9.0 10.0 12.0" \
+    HF_HOME=/workspace/.cache/huggingface \
+    UV_LINK_MODE=copy \
+    AITK_DIR=/app/ai-toolkit \
+    WORKSPACE=/workspace
+
+RUN apt-get update && apt-get install --no-install-recommends -y \
+    git \
+    curl \
+    ca-certificates \
+    build-essential \
+    cmake \
+    wget \
+    python3.12 \
+    python3-dev \
+    python3-venv \
+    ffmpeg \
+    tmux \
+    htop \
+    nvtop \
+    openssh-client \
+    openssh-server \
+    openssl \
+    rsync \
+    unzip \
+    zip \
+    fuse3 \
+    && ln -s /usr/bin/python3 /usr/bin/python \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL https://deb.nodesource.com/setup_24.x -o /tmp/nodesource_setup.sh && \
+    bash /tmp/nodesource_setup.sh && \
+    apt-get install -y nodejs && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/* /tmp/nodesource_setup.sh
+
+RUN curl -fsSL https://rclone.org/install.sh | bash && \
+    wget -qO- cli.runpod.net | bash && \
+    rclone version && runpodctl version
+
+COPY aitk.py /opt/aitk/aitk.py
+
+ARG AITK_REPO=https://github.com/ostris/ai-toolkit.git
+ARG AITK_REF=main
+ARG AITK_GIT_USER=
+# build.sh sets this to the current time so "latest main" is re-fetched every build
+ARG CACHEBUST=0
+
+RUN --mount=type=secret,id=aitk_git_token \
+    echo "cache bust: ${CACHEBUST}" && \
+    AITK_REPO="${AITK_REPO}" AITK_REF="${AITK_REF}" AITK_GIT_USER="${AITK_GIT_USER}" \
+    python3 /opt/aitk/aitk.py fetch
+
+# The checkout's own manager installs the venv (torch, requirements, accelerators),
+# ffmpeg and UI deps; cache mounts keep rebuilds on the build host fast.
+RUN --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=cache,target=/root/.npm \
+    python3 /opt/aitk/aitk.py install
+
+COPY fileserver.py dataset_import.py dataset_export.py /opt/fileserver/
+COPY start.sh /start.sh
+RUN chmod +x /start.sh
+
+# 8675 AI Toolkit UI, 8686 workspace file server, 22 SSH
+EXPOSE 8675 8686 22
+
+WORKDIR /workspace
+
+CMD ["/start.sh"]

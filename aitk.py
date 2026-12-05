@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""Fetch, install, update and launch an AI Toolkit checkout inside the container.
+
+Commands:
+  fetch            clone AITK_REPO at AITK_REF into AITK_DIR (image build)
+  install          sync python/node deps via the checkout's own manager, build the UI
+  update           on start: re-fetch (env override or baked source) and install if the commit changed
+  link-workspace   move persistent toolkit dirs + database onto the workspace volume
+  launch           exec the UI (worker + web) with the manager's runtime environment
+
+Environment:
+  AITK_REPO        git URL (https). Build default: upstream. Runtime default: the baked source
+  AITK_REF         branch, tag or commit. Build default: main. Runtime default: the baked ref
+  AITK_GIT_TOKEN   token/password for private repos (or the build secret aitk_git_token)
+  AITK_GIT_USER    username for the token (default x-access-token, works for GitHub)
+  AITK_UPDATE      1 (default) re-fetch the ref on start, 0 keep the baked commit
+                   unless AITK_REPO/AITK_REF override it
+  AITK_DIR         checkout location (default /app/ai-toolkit)
+  WORKSPACE        persistent volume (default /workspace)
+"""
+
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+DEFAULT_REPO = "https://github.com/ostris/ai-toolkit.git"
+DEFAULT_REF = "main"
+AITK_DIR = Path(os.environ.get("AITK_DIR", "/app/ai-toolkit"))
+WORKSPACE = Path(os.environ.get("WORKSPACE", "/workspace"))
+SOURCE_FILE = Path("/opt/aitk/source.json")
+TOKEN_SECRET = Path("/run/secrets/aitk_git_token")
+PERSISTED_DIRS = ["output", "datasets", "data", "models", "config"]
+PERSISTED_DB = "aitk_db.db"
+
+# The manager detects CUDA through nvidia-smi, which does not exist during
+# `docker build`. The image targets CUDA 13 hosts, so hand it that directly.
+CUDA_VERSION = "13.0"
+
+
+def log(msg: str):
+    print(f"[aitk] {msg}", flush=True)
+
+
+def die(msg: str):
+    print(f"[aitk] error: {msg}", file=sys.stderr, flush=True)
+    sys.exit(1)
+
+
+def run(cmd: list[str], cwd: Path | None = None, env: dict | None = None, capture: bool = False) -> str:
+    result = subprocess.run(cmd, cwd=cwd, env=env, check=False, text=True, stdout=subprocess.PIPE if capture else None)
+    if result.returncode != 0:
+        die(f"command failed ({result.returncode}): {' '.join(cmd)}")
+    return result.stdout.strip() if capture else ""
+
+
+# ------------------------------------------------------------------ git
+
+
+def git_token() -> str:
+    token = os.environ.get("AITK_GIT_TOKEN", "")
+    if not token and TOKEN_SECRET.is_file():
+        token = TOKEN_SECRET.read_text().strip()
+    return token
+
+
+def git(args: list[str], capture: bool = False) -> str:
+    """git with credentials supplied from the environment, never stored in the repo config or URL."""
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_LFS_SKIP_SMUDGE"] = "1"
+    cmd = ["git", "-C", str(AITK_DIR), "-c", "credential.helper="]
+    token = git_token()
+    if token:
+        env["AITK_GIT_TOKEN"] = token
+        env["AITK_GIT_USER"] = os.environ.get("AITK_GIT_USER") or "x-access-token"
+        helper = '!f() { test "$1" = get || exit 0; echo "username=$AITK_GIT_USER"; echo "password=$AITK_GIT_TOKEN"; }; f'
+        cmd += ["-c", f"credential.helper={helper}"]
+    return run(cmd + args, env=env, capture=capture)
+
+
+def checkout(repo: str, ref: str) -> str:
+    AITK_DIR.mkdir(parents=True, exist_ok=True)
+    if not (AITK_DIR / ".git").is_dir():
+        git(["init", "-q"])
+        git(["remote", "add", "origin", repo])
+    else:
+        git(["remote", "set-url", "origin", repo])
+    log(f"fetching {repo} @ {ref}")
+    git(["fetch", "--depth", "1", "--no-tags", "origin", ref])
+    git(["checkout", "-q", "--force", "--detach", "FETCH_HEAD"])
+    commit = git(["rev-parse", "HEAD"], capture=True)
+    log(f"checked out {commit}")
+    return commit
+
+
+def read_source() -> dict:
+    if SOURCE_FILE.is_file():
+        return json.loads(SOURCE_FILE.read_text())
+    return {}
+
+
+def write_source(repo: str, ref: str, commit: str):
+    SOURCE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    SOURCE_FILE.write_text(json.dumps({"repo": repo, "ref": ref, "commit": commit}, indent=2) + "\n")
+
+
+# ------------------------------------------------------------------ manager
+
+
+def manager_python(code: str):
+    """Run a snippet against the checkout's own manager package (stdlib-only, system python)."""
+    run([sys.executable, "-c", f"import sys; sys.path.insert(0, {str(AITK_DIR)!r})\n{code}"], cwd=AITK_DIR)
+
+
+def manager_env() -> dict:
+    """The manager's launch environment: venv, local ffmpeg/node on PATH and LD_LIBRARY_PATH."""
+    out = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            f"import sys, json; sys.path.insert(0, {str(AITK_DIR)!r})\n"
+            "from manager import launch\nprint(json.dumps(launch.build_env()))",
+        ],
+        cwd=AITK_DIR,
+        check=False,
+        text=True,
+        stdout=subprocess.PIPE,
+    )
+    if out.returncode != 0:
+        die("could not build the manager launch environment")
+    return json.loads(out.stdout)
+
+
+def detection_literal() -> str:
+    arch = platform.machine().lower()
+    arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(arch, arch)
+    detection = {
+        "os": "linux",
+        "arch": arch,
+        "python": platform.python_version(),
+        "nvidia": {"gpus": [], "driver": None, "cuda_version": CUDA_VERSION},
+        "rocm": None,
+        "backend": "cuda",
+    }
+    return json.dumps(detection)
+
+
+def install():
+    if not (AITK_DIR / "manager").is_dir():
+        die(f"{AITK_DIR} has no manager/ package; this ref predates the AI Toolkit manager")
+    log("syncing environment with the checkout's manager")
+    manager_python(
+        "import json\n"
+        "from manager import env, spec\n"
+        f"detection = json.loads({detection_literal()!r})\n"
+        "env.sync(spec.build_spec(detection), detection)"
+    )
+    env = manager_env()
+    ui = AITK_DIR / "ui"
+    log("building UI")
+    run(["npx", "prisma", "generate"], cwd=ui, env=env)
+    run(["npm", "run", "build"], cwd=ui, env=env)
+
+
+# ------------------------------------------------------------------ commands
+
+
+def cmd_fetch():
+    repo = os.environ.get("AITK_REPO") or DEFAULT_REPO
+    ref = os.environ.get("AITK_REF") or DEFAULT_REF
+    commit = checkout(repo, ref)
+    write_source(repo, ref, commit)
+
+
+def unlink_workspace_links():
+    for name in PERSISTED_DIRS + [PERSISTED_DB]:
+        path = AITK_DIR / name
+        if path.is_symlink():
+            path.unlink()
+
+
+def cmd_update():
+    mode = os.environ.get("AITK_UPDATE", "1")
+    if mode not in ("0", "1"):
+        die(f"AITK_UPDATE must be 0 or 1, got {mode!r}")
+    baked = read_source()
+    repo = os.environ.get("AITK_REPO") or baked.get("repo") or DEFAULT_REPO
+    ref = os.environ.get("AITK_REF") or baked.get("ref") or DEFAULT_REF
+    overridden = repo != baked.get("repo") or ref != baked.get("ref")
+    if mode == "0" and not overridden:
+        log(f"AITK_UPDATE=0, keeping {baked.get('repo')} @ {baked.get('commit')}")
+        return
+    unlink_workspace_links()
+    commit = checkout(repo, ref)
+    if commit == baked.get("commit"):
+        log("already at that commit")
+        write_source(repo, ref, commit)
+        return
+    install()
+    write_source(repo, ref, commit)
+
+
+def cmd_link_workspace():
+    base = WORKSPACE / "ai-toolkit"
+    base.mkdir(parents=True, exist_ok=True)
+    for name in PERSISTED_DIRS:
+        src, dst = AITK_DIR / name, base / name
+        dst.mkdir(parents=True, exist_ok=True)
+        if src.is_dir() and not src.is_symlink():
+            for item in src.iterdir():
+                target = dst / item.name
+                if target.exists() or target.is_symlink():
+                    continue
+                if item.is_dir() and not item.is_symlink():
+                    shutil.copytree(item, target, symlinks=True)
+                else:
+                    shutil.copy2(item, target, follow_symlinks=False)
+            shutil.rmtree(src)
+        elif src.is_symlink() or src.exists():
+            src.unlink()
+        src.symlink_to(dst)
+
+    db_src, db_dst = AITK_DIR / PERSISTED_DB, base / PERSISTED_DB
+    if db_src.is_file() and not db_src.is_symlink():
+        if not db_dst.exists():
+            shutil.copy2(db_src, db_dst)
+        db_src.unlink()
+    elif db_src.is_symlink():
+        db_src.unlink()
+    db_src.symlink_to(db_dst)
+
+    run(["npx", "prisma", "db", "push", "--skip-generate"], cwd=AITK_DIR / "ui", env=manager_env())
+    log(f"persistent data at {base}")
+
+
+def cmd_launch():
+    env = manager_env()
+    os.chdir(AITK_DIR / "ui")
+    npm = shutil.which("npm", path=env.get("PATH"))
+    if not npm:
+        die("npm not found")
+    os.execve(npm, [npm, "run", "start"], env)
+
+
+COMMANDS = {
+    "fetch": cmd_fetch,
+    "install": install,
+    "update": cmd_update,
+    "link-workspace": cmd_link_workspace,
+    "launch": cmd_launch,
+}
+
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1] not in COMMANDS:
+        die(f"usage: aitk.py {{{'|'.join(COMMANDS)}}}")
+    COMMANDS[sys.argv[1]]()
+
+
+if __name__ == "__main__":
+    main()
