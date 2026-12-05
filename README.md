@@ -1,51 +1,94 @@
 # aitk-runpod
 
-RunPod-style container for [AI Toolkit](https://github.com/ostris/ai-toolkit) that fetches the toolkit from git instead of living inside a fork. No models are baked in.
+RunPod container for [AI Toolkit](https://github.com/ostris/ai-toolkit) that fetches the toolkit from git instead of living inside a fork. No models are baked in.
 
-## Build
+Everything is served from one port behind nginx and one shared password:
 
-Run on a linux host with Docker BuildKit:
+| path | service |
+|------|---------|
+| `/` | dashboard: links, GPU/disk status, pod info, recent hub jobs |
+| `/dashboard`, `/jobs`, ... | AI Toolkit UI |
+| `/hub/` | **Workspace Hub**: Files, Datasets, Cloud sync, Remotes, Pod |
+
+## Image
+
+Published to `ghcr.io/example-git/aitk-runpod` by `.github/workflows/docker.yml` on every push to `main` (`latest`, `sha-<commit>`) and on `v*` tags (`<version>`, `<major>.<minor>`). *Run workflow* accepts an AI Toolkit repo/ref to bake in; the optional `AITK_GIT_TOKEN` repository secret is passed as a build secret for private toolkit repos.
+
+The repository is private, so the package starts private: make it public once under the package's *Package settings → Change visibility*. Later pushes keep that visibility.
+
+Local build on a linux host with Docker BuildKit:
 
 ```
 IMAGE=you/aitoolkit-runpod:latest PUSH=1 ./build.sh
 AITK_REPO=https://github.com/you/ai-toolkit.git AITK_REF=my-branch AITK_GIT_TOKEN=ghp_xxx ./build.sh
 ```
 
-Build variables: `IMAGE`, `PUSH`, `PLATFORM` (default `linux/amd64`), `AITK_REPO`, `AITK_REF`, `AITK_GIT_USER`, `AITK_GIT_TOKEN` (passed as a build secret, not stored in the image).
+Build variables: `IMAGE`, `PUSH`, `PLATFORM` (default `linux/amd64`), `AITK_REPO`, `AITK_REF`, `AITK_GIT_USER`, `AITK_GIT_TOKEN` (build secret, not stored in the image).
 
 The toolkit's own `manager/` installs the venv, torch, requirements, accelerators, ffmpeg and UI deps, so dependency pins follow the fetched commit.
 
-## Ports
+## RunPod template
 
-| port | service |
-|------|---------|
-| 8675 | AI Toolkit UI |
-| 8686 | workspace file server |
-| 22   | SSH (when `PUBLIC_KEY` is set) |
+`runpod/template.json` is the default pod template (RunPod REST API v2 body): 80 GB container disk, 200 GB volume at `/workspace`, ports `8080/http` and `22/tcp`, SSH keys injected, and `allowedCudaVersions` filled with every RunPod pod CUDA version >= `minCudaVersion` (13.0, needed by the cu130 wheels).
+
+```
+RUNPOD_API_KEY=... python3 runpod/sync_template.py               # create or update by name
+python3 runpod/sync_template.py --dry-run --image ghcr.io/...    # print the request body
+```
+
+The key needs `templates:write` and `catalog:read`. With a `RUNPOD_API_KEY` repository secret, the workflow updates the template to the new `sha-<commit>` image after each `main`/tag build, so new pods never start from a stale cached `latest`.
+
+## Access
+
+One password protects the dashboard, the AI Toolkit UI and the hub: `ACCESS_PASSWORD`, else RunPod's generated `JUPYTER_PASSWORD` (the template sets `startJupyter` so RunPod creates one), else a random one. Unless set explicitly it is printed in the container log with the dashboard URL (`https://<pod>-8080.proxy.runpod.net`) and the SSH command. nginx checks the hub's session cookie on every request (`auth_request`), so one login covers everything; sessions live in memory and end with the container.
+
+The toolkit itself still listens on 8675 inside the container and the hub on 127.0.0.1:8686; only 8080 and 22 are published.
 
 Host requirement: NVIDIA driver >= 580 (CUDA 13).
 
-## Runtime environment
+## Environment
 
 | variable | effect |
 |----------|--------|
+| `ACCESS_PASSWORD` | shared password (see Access) |
 | `AITK_REPO` / `AITK_REF` | switch the toolkit source on start (default: what the image was built with) |
 | `AITK_UPDATE` | `1` (default) re-fetch the ref on start; `0` keep the baked commit unless `AITK_REPO`/`AITK_REF` override it |
 | `AITK_GIT_TOKEN` / `AITK_GIT_USER` | https credentials for private repos; user defaults to `x-access-token` (GitHub), use `oauth2` for GitLab. Unset after the update step |
-| `FILES_PASSWORD` | file server password; when unset a random one is generated and printed in the container log |
-| `FILES_ROOT` / `FILES_PORT` | file server root (default `/workspace`) and port (default `8686`) |
 | `DATASETS_ROOT` | dataset import destination (default: the toolkit's `DATASETS_FOLDER` setting, else `<toolkit>/datasets`) |
-| `RCLONE_CONF_B64` | base64 `rclone.conf` written at start |
-| `PUBLIC_KEY` | enables SSH |
-| `AI_TOOLKIT_AUTH` | AI Toolkit UI auth token (toolkit's own setting) |
+| `RCLONE_CONFIG` | rclone config (default `/workspace/.config/rclone/rclone.conf`) |
+| `AI_TOOLKIT_AUTH` | the toolkit's own extra login, independent of `ACCESS_PASSWORD`; leave unset |
+
+RunPod-provided variables and where they are used:
+
+| variable | use |
+|----------|-----|
+| `RUNPOD_POD_ID` | dashboard URL in the log, dashboard header, Pod page, pod controls |
+| `RUNPOD_PUBLIC_IP`, `RUNPOD_TCP_PORT_22` (and other `RUNPOD_TCP_PORT_*`) | ready-to-copy `ssh` and `rsync` commands (pull runs, push datasets) on the dashboard, Pod page and log |
+| `RUNPOD_GPU_COUNT`, `RUNPOD_CPU_COUNT`, `RUNPOD_DC_ID`, `RUNPOD_POD_HOSTNAME` | dashboard and Pod page |
+| `RUNPOD_VOLUME_ID` | shows the network volume, or warns that `/workspace` is deleted with the pod |
+| `RUNPOD_API_KEY` | pod-scoped key used by the Pod page's *Restart container* / *Stop pod*; kept only in the hub's environment |
+| `PUBLIC_KEY` | SSH authorized keys |
+| `JUPYTER_PASSWORD` | shared-password fallback |
+| `CUDA_VERSION`, `PYTORCH_VERSION` | shown on the Pod page (PyTorch read from the toolkit venv first) |
+
+All `RUNPOD_*`, `HF_*`, `CUDA_VERSION`, `PYTORCH_VERSION` and `RCLONE_CONFIG` are written to `/etc/rp_environment` for SSH sessions, which also get the toolkit venv on `PATH`.
 
 ## Persistence
 
-On start the toolkit's `output`, `datasets`, `data`, `models`, `config` and `aitk_db.db` are moved to `/workspace/ai-toolkit/` and symlinked back. Hugging Face downloads go to `/workspace/.cache/huggingface`.
+On start the toolkit's `output`, `datasets`, `data`, `models`, `config` and `aitk_db.db` are moved to `/workspace/ai-toolkit/` and symlinked back. Hugging Face downloads go to `/workspace/.cache/huggingface`, rclone remotes to `/workspace/.config/rclone/`.
 
-## File server
+## Workspace Hub
 
-Password login (session cookie held in memory, gone with the container), directory browsing, ranged downloads, streamed zip of any folder, and rclone copy/sync to Google Drive, Dropbox, etc. Add a remote by running `rclone authorize "drive"` (or `"dropbox"`) on a machine with a browser and pasting the token, or by pasting a full `rclone.conf`. RunPod pods have no FUSE, so use copy/sync there; `rclone mount` works on hosts that pass `--device /dev/fuse --cap-add SYS_ADMIN`.
+- **Files**: browse `/workspace`, ranged downloads, streamed zip of any folder.
+- **Cloud sync**: rclone copy/sync of any folder to or from a remote, as background jobs with logs.
+- **Remotes**:
+  - Google Drive, Dropbox, Box sign-in entirely in the browser: the pod runs `rclone authorize`, the hub hands over the provider's sign-in link, and the address the browser lands on afterwards (`http://127.0.0.1:53682/?...`, which fails to load) is pasted back and replayed inside the pod. Optional own OAuth client ID/secret (rclone's shared Google client is being rate limited).
+  - S3-compatible (AWS, R2, Wasabi, other), Backblaze B2, SFTP (password obscured with `rclone obscure`, or a PEM key).
+  - Token paste from `rclone authorize` on another machine, and a full `rclone.conf` editor.
+  - Every save is followed by a test listing; remotes can be tested and deleted.
+- **Pod**: RunPod details, SSH/rsync commands, restart or stop the pod.
+
+RunPod pods have no FUSE, so use copy/sync there; `rclone mount` works on hosts that pass `--device /dev/fuse --cap-add SYS_ADMIN`.
 
 ## Dataset import
 
@@ -95,7 +138,7 @@ Control words: control, ctrl, input, source, src, original, before, reference, r
 | `control/`, `control_N/` | per-target controls otherwise |
 | `mask/` | masks |
 
-Control and mask folders default to the `<name>_control*` and `<name>_mask` siblings and can be changed. Destinations: browser download (streamed), `/workspace/exports/`, or an rclone remote (Google Drive, Dropbox, ...). The remote is checked with a listing first, the zip is staged in `/workspace/.exports/` and removed after upload. Remotes can be tested from **Cloud sync**.
+Control and mask folders default to the `<name>_control*` and `<name>_mask` siblings and can be changed. Destinations: browser download (streamed), `/workspace/exports/`, or an rclone remote (Google Drive, Dropbox, ...). The remote is checked with a listing first, the zip is staged in `/workspace/.exports/` and removed after upload. Remotes are managed on **Remotes**.
 
 ## Files
 
@@ -103,6 +146,11 @@ Control and mask folders default to the `<name>_control*` and `<name>_mask` sibl
 - `build.sh` — build/push wrapper
 - `aitk.py` — fetch / install / update / link-workspace / launch for the toolkit checkout
 - `start.sh` — container entrypoint
-- `fileserver.py` — workspace file server (stdlib only)
+- `hub.py` — Workspace Hub (stdlib only)
+- `remotes.py` — rclone config editing and in-browser OAuth
+- `pod.py` — RunPod environment and pod actions
+- `nginx/aitk.conf`, `nginx/dashboard.html` — single entry point and dashboard
+- `runpod/template.json`, `runpod/sync_template.py` — default RunPod template and API sync
+- `.github/workflows/docker.yml` — image build/publish and template update
 - `dataset_import.py` — zip analysis and extraction into AI Toolkit dataset folders
 - `dataset_export.py` — dataset folders to a flat portable zip

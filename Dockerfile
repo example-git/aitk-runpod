@@ -32,6 +32,8 @@ RUN apt-get update && apt-get install --no-install-recommends -y \
     unzip \
     zip \
     fuse3 \
+    nginx \
+    && rm -f /etc/nginx/sites-enabled/default \
     && ln -s /usr/bin/python3 /usr/bin/python \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
@@ -65,12 +67,15 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=cache,target=/root/.npm \
     python3 /opt/aitk/aitk.py install
 
-COPY fileserver.py dataset_import.py dataset_export.py /opt/fileserver/
+COPY hub.py dataset_import.py dataset_export.py remotes.py pod.py /opt/hub/
+COPY nginx/aitk.conf /etc/nginx/conf.d/aitk.conf
+COPY nginx/dashboard.html /opt/dashboard/index.html
 COPY start.sh /start.sh
-RUN chmod +x /start.sh
+RUN chmod +x /start.sh && nginx -t
 
-# 8675 AI Toolkit UI, 8686 workspace file server, 22 SSH
-EXPOSE 8675 8686 22
+# 8080 dashboard (nginx: AI Toolkit UI + Workspace Hub behind one login), 22 SSH.
+# The toolkit (8675) and hub (127.0.0.1:8686) are internal.
+EXPOSE 8080 22
 
 WORKDIR /workspace
 

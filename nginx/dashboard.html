@@ -1,0 +1,122 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI Toolkit pod</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:0;background:#111;color:#ddd}
+header{display:flex;gap:1.2em;align-items:center;padding:.7em 1.2em;background:#1c1c1c;border-bottom:1px solid #333}
+header .right{margin-left:auto}
+main{padding:1.2em;max-width:1100px}
+a{color:#7ab7ff;text-decoration:none}a:hover{text-decoration:underline}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:1em;margin-bottom:1.5em}
+.card{display:block;background:#1a1a1a;border:1px solid #333;border-radius:8px;padding:1em;color:#ddd}
+.card:hover{border-color:#7ab7ff;text-decoration:none}
+.card h3{margin:0 0 .4em;color:#7ab7ff}
+.card p{margin:0;color:#999;font-size:.92em}
+h2{font-size:1.05em;color:#999;font-weight:500;margin:1.5em 0 .6em}
+table{border-collapse:collapse;width:100%}
+td,th{padding:.35em .6em;border-bottom:1px solid #2a2a2a;text-align:left}
+th{color:#999;font-weight:500}
+.muted{color:#888}
+.bar{background:#2a2a2a;border-radius:4px;height:.6em;overflow:hidden;min-width:120px}
+.bar span{display:block;height:100%;background:#7ab7ff}
+</style>
+</head>
+<body>
+<header><strong>AI Toolkit pod</strong><span class="muted" id="podid"></span><a class="right" href="/hub/logout">Log out</a></header>
+<main>
+<div class="grid">
+  <a class="card" href="/dashboard"><h3>AI Toolkit</h3><p>Training dashboard, jobs, samples and settings.</p></a>
+  <a class="card" href="/jobs/new"><h3>New training job</h3><p>Configure and queue a LoRA or fine-tune run.</p></a>
+  <a class="card" href="/hub/datasets"><h3>Datasets</h3><p>Upload a zip and sort it into standard or edit datasets; export datasets to a zip or the cloud.</p></a>
+  <a class="card" href="/hub/browse/ai-toolkit/output/"><h3>Model runs</h3><p>Browse training output, download checkpoints and samples, zip whole runs.</p></a>
+  <a class="card" href="/hub/sync"><h3>Cloud sync</h3><p>Copy runs and datasets to and from your remotes.</p></a>
+  <a class="card" href="/hub/remotes"><h3>Remotes</h3><p>Connect Google Drive, Dropbox, Box, S3/R2, B2 or an SFTP server.</p></a>
+  <a class="card" href="/hub/browse/"><h3>Files</h3><p>The whole <code>/workspace</code> volume.</p></a>
+  <a class="card" href="/hub/pod"><h3>Pod</h3><p>SSH and rsync commands, restart or stop the pod.</p></a>
+</div>
+
+<h2>Pod</h2>
+<table id="pod"><tr><td class="muted">loading…</td></tr></table>
+
+<h2>GPUs</h2>
+<table id="gpus"><tr><td class="muted">loading…</td></tr></table>
+
+<h2>Workspace volume</h2>
+<table id="disk"><tr><td class="muted">loading…</td></tr></table>
+
+<h2>Recent hub jobs</h2>
+<table id="jobs"><tr><td class="muted">loading…</td></tr></table>
+</main>
+<script>
+function fmt(bytes) {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  while (bytes >= 1024 && i < units.length - 1) { bytes /= 1024; i++; }
+  return bytes.toFixed(i ? 1 : 0) + " " + units[i];
+}
+function cell(text, cls) {
+  const td = document.createElement("td");
+  td.textContent = text;
+  if (cls) td.className = cls;
+  return td;
+}
+function bar(fraction) {
+  const td = document.createElement("td");
+  const outer = document.createElement("div");
+  outer.className = "bar";
+  const inner = document.createElement("span");
+  inner.style.width = Math.round(Math.min(Math.max(fraction, 0), 1) * 100) + "%";
+  outer.appendChild(inner);
+  td.appendChild(outer);
+  return td;
+}
+function fill(table, header, rows, empty) {
+  table.replaceChildren();
+  const head = document.createElement("tr");
+  header.forEach(h => { const th = document.createElement("th"); th.textContent = h; head.appendChild(th); });
+  table.appendChild(head);
+  if (!rows.length) { const tr = document.createElement("tr"); tr.appendChild(cell(empty, "muted")); table.appendChild(tr); return; }
+  rows.forEach(cells => { const tr = document.createElement("tr"); cells.forEach(c => tr.appendChild(c)); table.appendChild(tr); });
+}
+async function refresh() {
+  let data;
+  try {
+    const resp = await fetch("/hub/api/status", { credentials: "same-origin" });
+    if (resp.redirected || !resp.ok) { location.href = "/hub/login?next=/"; return; }
+    data = await resp.json();
+  } catch (e) { return; }
+  const p = data.pod;
+  document.getElementById("podid").textContent = p.pod_id ? "pod " + p.pod_id + (p.datacenter ? " · " + p.datacenter : "") : "";
+  const podRows = [
+    ["GPUs / CPUs", (p.gpu_count || "?") + " / " + (p.cpu_count || "?")],
+    ["CUDA / PyTorch", (p.cuda_version || "?") + " / " + (p.pytorch_version || "?")],
+    ["Network volume", p.volume_id || "none: /workspace is deleted with the pod"],
+    ["Remotes", data.remotes.length ? data.remotes.join(", ") : "none (add one under Remotes)"],
+  ];
+  if (p.commands.ssh) podRows.push(["SSH", p.commands.ssh], ["Pull runs", p.commands.pull_runs]);
+  fill(document.getElementById("pod"), ["", ""], podRows.map(r => [cell(r[0], "muted"), cell(r[1])]), "");
+  fill(document.getElementById("gpus"), ["GPU", "Utilization", "", "Memory", "", "Temp"],
+    data.gpus.map(g => [cell(g.name), cell(g.util + "%"), bar(g.util / 100),
+      cell(g.mem_used + " / " + g.mem_total + " MiB"), bar(g.mem_used / g.mem_total), cell(g.temp + " °C")]),
+    "No GPU visible (nvidia-smi unavailable).");
+  const w = data.workspace;
+  fill(document.getElementById("disk"), ["Path", "Free", "Total", "Used"],
+    [[cell(w.path), cell(fmt(w.free)), cell(fmt(w.total)), bar(1 - w.free / w.total)]], "");
+  fill(document.getElementById("jobs"), ["Job", "Status"],
+    data.jobs.map(j => {
+      const td = document.createElement("td");
+      const a = document.createElement("a");
+      a.href = "/hub/jobs/" + j.id;
+      a.textContent = j.summary;
+      td.appendChild(a);
+      return [td, cell(j.status)];
+    }), "No imports, exports or transfers yet.");
+}
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>

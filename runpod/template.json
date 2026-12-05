@@ -1,0 +1,30 @@
+{
+  "minCudaVersion": "13.0",
+  "template": {
+    "name": "AI Toolkit (aitk-runpod)",
+    "image": "ghcr.io/example-git/aitk-runpod:latest",
+    "category": "NVIDIA",
+    "public": false,
+    "serverless": false,
+    "disk": 80,
+    "mounts": {
+      "persistent": {
+        "size": 200,
+        "path": "/workspace"
+      }
+    },
+    "ports": [
+      "8080/http",
+      "22/tcp"
+    ],
+    "env": {
+      "ACCESS_PASSWORD": "",
+      "AITK_UPDATE": "1",
+      "AITK_REPO": "",
+      "AITK_REF": "",
+      "AITK_GIT_TOKEN": ""
+    },
+    "startJupyter": true,
+    "startSsh": true
+  }
+}

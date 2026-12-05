@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Password-protected workspace file browser with streaming zip downloads, dataset import and rclone transfers.
+"""Workspace Hub: password-protected pages for files, datasets and cloud sync of the pod workspace.
 
 Environment:
-  FILES_PASSWORD            login password (start.sh generates one when unset)
-  FILES_PASSWORD_GENERATED  "1" when the password was generated, so it is printed to the log
-  FILES_ROOT                directory to expose (default /workspace)
-  FILES_PORT                listen port (default 8686)
+  ACCESS_PASSWORD           shared login password (start.sh generates one when unset)
+  ACCESS_PASSWORD_GENERATED "1" when the password was generated, so it is printed to the log
+  HUB_ROOT                  directory to expose (default /workspace)
+  HUB_HOST / HUB_PORT       listen address (default 127.0.0.1:8686, behind nginx)
+  HUB_BASE_PATH             public path prefix nginx serves the hub under (e.g. /hub)
   DATASETS_ROOT             dataset import destination (default: the toolkit's DATASETS_FOLDER setting)
   RCLONE_CONFIG             rclone config path (rclone's own variable)
 """
@@ -33,13 +34,18 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import dataset_import as datasets
 import dataset_export
+import pod
+import remotes
 
-ROOT = Path(os.environ.get("FILES_ROOT", "/workspace")).resolve()
-PORT = int(os.environ.get("FILES_PORT", "8686"))
-PASSWORD = os.environ.get("FILES_PASSWORD") or secrets.token_urlsafe(18)
-PASSWORD_GENERATED = os.environ.get("FILES_PASSWORD_GENERATED") == "1" or not os.environ.get("FILES_PASSWORD")
-RCLONE_CONF = Path(os.environ.get("RCLONE_CONFIG", str(Path.home() / ".config/rclone/rclone.conf")))
-JOB_LOG_DIR = Path("/tmp/fileserver-jobs")
+OAUTH = remotes.OAuthFlow()
+
+ROOT = Path(os.environ.get("HUB_ROOT", "/workspace")).resolve()
+HOST = os.environ.get("HUB_HOST", "127.0.0.1")
+PORT = int(os.environ.get("HUB_PORT", "8686"))
+BASE_PATH = os.environ.get("HUB_BASE_PATH", "").rstrip("/")
+PASSWORD = os.environ.get("ACCESS_PASSWORD") or secrets.token_urlsafe(18)
+PASSWORD_GENERATED = os.environ.get("ACCESS_PASSWORD_GENERATED") == "1" or not os.environ.get("ACCESS_PASSWORD")
+JOB_LOG_DIR = Path("/tmp/hub-jobs")
 UPLOAD_DIR = ROOT / ".uploads"
 
 SESSION_TTL = 7 * 24 * 3600
@@ -47,7 +53,6 @@ CHUNK = 1024 * 1024
 MAX_FORM_BYTES = 1024 * 1024
 CSRF_KEY = secrets.token_bytes(32)
 REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]*$")
-REMOTE_TYPES = ["drive", "dropbox", "onedrive", "s3", "b2"]
 
 SESSIONS: dict[str, float] = {}
 SESSIONS_LOCK = threading.Lock()
@@ -102,6 +107,48 @@ def resolve_rel(rel: str) -> Path | None:
 
 def rel_of(path: Path) -> str:
     return "" if path == ROOT else path.relative_to(ROOT).as_posix()
+
+
+LOCAL_LINK_RE = re.compile(r'((?:href|action|src)=")/(?!/|~/)')
+
+
+def with_base(location: str) -> str:
+    """Hub-local absolute path -> public path; '/~/x' addresses '/x' outside the hub."""
+    if location.startswith("/~/"):
+        return location[2:]
+    if location.startswith("/") and not location.startswith("//"):
+        return BASE_PATH + location
+    return location
+
+
+def rebase_html(body: str) -> str:
+    body = LOCAL_LINK_RE.sub(lambda m: m.group(1) + BASE_PATH + "/", body)
+    return body.replace('="/~/', '="/')
+
+
+def safe_next(value: str) -> str:
+    """A same-origin path to return to after login, else the dashboard."""
+    if value.startswith("/") and not value.startswith("//") and "\\" not in value:
+        return value
+    return "/"
+
+
+def gpu_status() -> list[dict]:
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    gpus = []
+    for line in out.stdout.strip().splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) == 5:
+            name, util, used, total, temp = parts
+            gpus.append({"name": name, "util": util, "mem_used": used, "mem_total": total, "temp": temp})
+    return gpus
 
 
 def csrf_for(session: str) -> str:
@@ -306,11 +353,11 @@ def parse_multipart(rfile, length: int, boundary: bytes, file_dest: Path) -> tup
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "workspace-files"
+    server_version = "workspace-hub"
     sys_version = ""
 
     def log_message(self, fmt, *args):
-        sys.stdout.write(f"[files] {self.address_string()} {fmt % args}\n")
+        sys.stdout.write(f"[hub] {self.address_string()} {fmt % args}\n")
 
     # ---------------------------------------------------------------- helpers
 
@@ -319,7 +366,7 @@ class Handler(BaseHTTPRequestHandler):
             cookie = SimpleCookie(self.headers.get("Cookie", ""))
         except CookieError:
             return None
-        morsel = cookie.get("files_session")
+        morsel = cookie.get("hub_session")
         if not morsel:
             return None
         token = morsel.value
@@ -339,8 +386,17 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cache-Control", "no-store")
 
+    def send_json(self, payload, status: int = 200):
+        data = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.security_headers()
+        self.end_headers()
+        self.wfile.write(data)
+
     def send_html(self, body: str, status: int = 200, extra_headers: dict | None = None):
-        data = body.encode()
+        data = rebase_html(body).encode()
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -353,7 +409,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def redirect(self, location: str, extra_headers: dict | None = None):
         self.send_response(303)
-        self.send_header("Location", location)
+        self.send_header("Location", with_base(location))
         self.send_header("Content-Length", "0")
         for key, value in (extra_headers or {}).items():
             self.send_header(key, value)
@@ -363,7 +419,9 @@ class Handler(BaseHTTPRequestHandler):
         nav = ""
         if session:
             nav = (
+                '<a href="/~/">Dashboard</a><a href="/~/dashboard">AI Toolkit</a>'
                 '<a href="/browse/">Files</a><a href="/datasets">Datasets</a><a href="/sync">Cloud sync</a>'
+                '<a href="/remotes">Remotes</a><a href="/pod">Pod</a>'
                 f'<form method="post" action="/logout"><input type="hidden" name="csrf" value="{csrf_for(session)}">'
                 '<button>Log out</button></form>'
             )
@@ -371,8 +429,8 @@ class Handler(BaseHTTPRequestHandler):
         return (
             '<!doctype html><html><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
-            f"{meta}<title>{esc(title)}</title><style>{CSS}</style></head>"
-            f"<body><header><strong>workspace</strong>{nav}</header><main>{body}</main></body></html>"
+            f"{meta}<title>{esc(title)} · Workspace Hub</title><style>{CSS}</style></head>"
+            f"<body><header><strong>Workspace Hub</strong>{nav}</header><main>{body}</main></body></html>"
         )
 
     def read_form(self) -> dict[str, str] | None:
@@ -405,10 +463,25 @@ class Handler(BaseHTTPRequestHandler):
         path = unquote(url.path)
         query = parse_qs(url.query)
         if path == "/login":
-            return self.send_html(self.login_page(""))
+            return self.send_html(self.login_page("", safe_next(query.get("next", ["/"])[0])))
+        if path == "/auth":
+            # nginx auth_request: 204 lets the request through, 401 sends it to the login page
+            self.send_response(204 if self.session() else 401)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         session = self.session()
         if not session:
             return self.redirect("/login")
+        if path == "/api/status":
+            return self.status(session)
+        if path == "/logout":
+            body = (
+                "<h3>Log out?</h3>"
+                f'<form method="post" action="/logout"><input type="hidden" name="csrf" value="{csrf_for(session)}">'
+                "<button>Log out</button></form>"
+            )
+            return self.send_html(self.page("Log out", body, session))
         if path == "/":
             return self.redirect("/browse/")
         if path.startswith("/browse/") or path == "/browse":
@@ -421,6 +494,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.sync_page(session, query.get("path", [""])[0], "")
         if path.startswith("/jobs/"):
             return self.job_page(path[len("/jobs/"):], session)
+        if path == "/remotes":
+            return self.remotes_page(session, "")
+        if path == "/pod":
+            return self.pod_page(session, "")
         if path == "/datasets":
             return self.datasets_page(session, "")
         if path == "/datasets/plan":
@@ -451,49 +528,66 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/logout":
             with SESSIONS_LOCK:
                 SESSIONS.pop(session, None)
-            return self.redirect("/login", {"Set-Cookie": "files_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"})
+            return self.redirect("/login", {"Set-Cookie": "hub_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"})
         if path == "/sync/run":
             return self.start_transfer(form, session)
-        if path == "/sync/remote":
-            return self.add_remote(form, session)
-        if path == "/sync/config":
-            return self.replace_config(form, session)
         if path.startswith("/jobs/stop/"):
             return self.stop_job(path[len("/jobs/stop/"):])
         if path == "/datasets/import":
             return self.dataset_import(form, session)
         if path == "/datasets/export":
             return self.dataset_export_start(form, session)
-        if path == "/sync/test":
-            return self.test_remote(form, session)
+        if path.startswith("/remotes/"):
+            return self.remotes_post(path[len("/remotes/"):], form, session)
+        if path.startswith("/pod/"):
+            return self.pod_action(path[len("/pod/"):], session)
         self.send_error(404)
 
     # ---------------------------------------------------------------- auth
 
-    def login_page(self, error: str) -> str:
+    def login_page(self, error: str, next_path: str = "/") -> str:
         err = f'<p class="err">{esc(error)}</p>' if error else ""
         body = (
             f"<h2>Log in</h2>{err}"
             '<form method="post" action="/login">'
+            f'<input type="hidden" name="next" value="{esc(next_path)}">'
             '<label>Password <input type="password" name="password" autofocus required></label>'
             "<button>Log in</button></form>"
+            '<p class="muted">One password for the dashboard, AI Toolkit and the Workspace Hub.</p>'
         )
         return self.page("Log in", body, None)
 
     def login(self, form: dict[str, str]):
+        next_path = safe_next(form.get("next", "/"))
         if not hmac.compare_digest(form.get("password", "").encode(), PASSWORD.encode()):
             time.sleep(1)
-            return self.send_html(self.login_page("Wrong password"), 401)
+            return self.send_html(self.login_page("Wrong password", next_path), 401)
         token = secrets.token_urlsafe(32)
         now = time.time()
         with SESSIONS_LOCK:
             for key in [k for k, exp in SESSIONS.items() if exp < now]:
                 del SESSIONS[key]
             SESSIONS[token] = now + SESSION_TTL
-        cookie = f"files_session={token}; Path=/; Max-Age={SESSION_TTL}; HttpOnly; SameSite=Strict"
+        cookie = f"hub_session={token}; Path=/; Max-Age={SESSION_TTL}; HttpOnly; SameSite=Lax"
         if self.secure_cookie():
             cookie += "; Secure"
-        self.redirect("/browse/", {"Set-Cookie": cookie})
+        self.redirect("/~" + next_path, {"Set-Cookie": cookie})
+
+    def status(self, session: str):
+        usage = shutil.disk_usage(ROOT)
+        with JOBS_LOCK:
+            jobs = [
+                {"id": j["id"], "kind": j["kind"], "summary": j["summary"], "status": j["status"]}
+                for j in sorted(JOBS.values(), key=lambda j: j["started"], reverse=True)[:10]
+            ]
+        self.send_json({
+            "workspace": {"path": str(ROOT), "free": usage.free, "total": usage.total},
+            "gpus": gpu_status(),
+            "jobs": jobs,
+            "base": BASE_PATH,
+            "pod": pod.info(),
+            "remotes": [name for name, _type in remotes.remotes()],
+        })
 
     # ---------------------------------------------------------------- files
 
@@ -638,7 +732,7 @@ class Handler(BaseHTTPRequestHandler):
                     try:
                         archive.write(real, arcname)
                     except OSError as exc:
-                        sys.stdout.write(f"[files] zip skipped {file_path}: {exc}\n")
+                        sys.stdout.write(f"[hub] zip skipped {file_path}: {exc}\n")
 
     # ---------------------------------------------------------------- rclone
 
@@ -646,9 +740,7 @@ class Handler(BaseHTTPRequestHandler):
         csrf = csrf_for(session)
         remotes = list_remotes()
         remote_list = ", ".join(esc(r) for r in remotes) or '<span class="muted">none configured</span>'
-        test_options = "".join(f'<option value="{esc(r)}">{esc(r)}</option>' for r in remotes)
         options = "".join(f'<option value="{esc(r)}">' for r in remotes)
-        type_options = "".join(f'<option value="{t}">{t}</option>' for t in REMOTE_TYPES)
 
         with JOBS_LOCK:
             jobs = sorted((j for j in JOBS.values() if j["kind"] == "sync"), key=lambda j: j["started"], reverse=True)
@@ -674,24 +766,7 @@ class Handler(BaseHTTPRequestHandler):
 <fieldset><legend>Transfers</legend>{jobs_html}</fieldset>
 
 <fieldset><legend>Remotes</legend>
-<p>Configured: {remote_list}</p>
-<form method="post" action="/sync/test">
-<input type="hidden" name="csrf" value="{csrf}">
-<label>Test a remote <select name="remote">{test_options}</select></label>
-<button{" disabled" if not remotes else ""}>Test</button></form>
-<p class="muted">On a machine with a browser run <code>rclone authorize "drive"</code> (or <code>"dropbox"</code>) and paste the JSON token it prints.
-Config lives in the container only and is gone when the container is removed.</p>
-<form method="post" action="/sync/remote">
-<input type="hidden" name="csrf" value="{csrf}">
-<label>Name <input name="name" required placeholder="gdrive"></label>
-<label>Type <select name="type">{type_options}</select></label>
-<label>Token JSON <textarea name="token" rows="3" cols="70" required></textarea></label>
-<button>Add remote</button></form>
-<details><summary>Paste a whole rclone.conf instead</summary>
-<form method="post" action="/sync/config">
-<input type="hidden" name="csrf" value="{csrf}">
-<textarea name="config" rows="10" cols="80" required></textarea><br>
-<button class="danger">Replace rclone.conf</button></form></details>
+<p>Configured: {remote_list} &middot; <a href="/remotes">manage remotes</a></p>
 </fieldset>"""
         self.send_html(self.page("Cloud sync", body, session))
 
@@ -771,43 +846,223 @@ Config lives in the container only and is gone when the container is removed.</p
             proc.terminate()
         self.redirect(f"/jobs/{job_id}")
 
-    def add_remote(self, form: dict[str, str], session: str):
+    # ---------------------------------------------------------------- remotes
+
+    def remotes_page(self, session: str, message: str):
+        csrf = csrf_for(session)
+        hidden = f'<input type="hidden" name="csrf" value="{csrf}">'
+        configured = remotes.remotes()
+        rows = "".join(
+            f'<tr><td>{esc(name)}</td><td class="muted">{esc(kind)}</td><td class="actions">'
+            f'<form method="post" action="/remotes/test" style="display:inline">{hidden}<input type="hidden" name="name" value="{esc(name)}"><button>Test</button></form> '
+            f'<form method="post" action="/remotes/delete" style="display:inline">{hidden}<input type="hidden" name="name" value="{esc(name)}"><button class="danger">Delete</button></form>'
+            f'</td></tr>'
+            for name, kind in configured
+        )
+        table = f"<table><tr><th>Name</th><th>Type</th><th></th></tr>{rows}</table>" if rows else '<p class="muted">No remotes yet.</p>'
+
+        provider_options = "".join(f'<option value="{k}">{esc(v["label"])}</option>' for k, v in remotes.OAUTH_PROVIDERS.items())
+        if OAUTH.active() and OAUTH.sign_in_url:
+            label = remotes.OAUTH_PROVIDERS[OAUTH.provider]["label"]
+            oauth_html = f"""<p>Connecting <strong>{esc(label)}</strong> as <code>{esc(OAUTH.name)}</code>.</p>
+<ol>
+<li><a href="{esc(OAUTH.sign_in_url)}" target="_blank" rel="noopener noreferrer">Open the {esc(label)} sign-in page</a> and allow access.</li>
+<li>The browser then lands on an address starting with <code>http://127.0.0.1:53682/</code> that fails to load. That is expected:
+copy the whole address from the address bar and paste it here.</li>
+</ol>
+<form method="post" action="/remotes/oauth-finish">{hidden}
+<label>Address <input name="callback" size="90" required placeholder="http://127.0.0.1:53682/?state=...&amp;code=..."></label>
+<button>Finish</button></form>
+<form method="post" action="/remotes/oauth-cancel">{hidden}<button class="danger">Cancel</button></form>"""
+        else:
+            oauth_html = f"""<form method="post" action="/remotes/oauth-start">{hidden}
+<label>Service <select name="provider">{provider_options}</select></label>
+<label>Remote name <input name="name" required placeholder="gdrive"></label>
+<details><summary>Own OAuth client (optional)</summary>
+<p class="muted">rclone's shared Google Drive client is being rate limited; your own Google Cloud OAuth client avoids that.
+Use redirect URI <code>http://127.0.0.1:53682/</code>.</p>
+<label>Client ID <input name="client_id" size="60"></label>
+<label>Client secret <input name="client_secret" size="60"></label></details>
+<button>Sign in</button></form>"""
+
+        s3_options = "".join(f'<option value="{k}">{esc(v)}</option>' for k, v in remotes.S3_PROVIDERS.items())
+        raw = remotes.read_raw()
+        msg = f"<p>{message}</p>" if message else ""
+        body = f"""{msg}
+<fieldset><legend>Remotes</legend>{table}
+<p class="muted">Config: <code>{esc(remotes.config_path())}</code> (on the workspace volume, so remotes survive pod restarts).</p></fieldset>
+
+<fieldset><legend>Google Drive, Dropbox, Box</legend>{oauth_html}</fieldset>
+
+<fieldset><legend>S3-compatible (S3, R2, Wasabi, MinIO...)</legend>
+<form method="post" action="/remotes/s3">{hidden}
+<label>Remote name <input name="name" required placeholder="r2"></label>
+<label>Provider <select name="provider">{s3_options}</select></label>
+<label>Access key ID <input name="access_key_id" size="50" required></label>
+<label>Secret access key <input type="password" name="secret_access_key" size="50" required></label>
+<label>Region <input name="region" placeholder="auto / us-east-1"></label>
+<label>Endpoint <input name="endpoint" size="60" placeholder="https://&lt;account&gt;.r2.cloudflarestorage.com (empty for AWS)"></label>
+<button>Save</button></form></fieldset>
+
+<fieldset><legend>Backblaze B2</legend>
+<form method="post" action="/remotes/b2">{hidden}
+<label>Remote name <input name="name" required placeholder="b2"></label>
+<label>Key ID <input name="account" size="50" required></label>
+<label>Application key <input type="password" name="key" size="50" required></label>
+<button>Save</button></form></fieldset>
+
+<fieldset><legend>SFTP (your own server or NAS)</legend>
+<form method="post" action="/remotes/sftp">{hidden}
+<label>Remote name <input name="name" required placeholder="nas"></label>
+<label>Host <input name="host" required></label>
+<label>Port <input name="port" value="22" size="6"></label>
+<label>User <input name="user" required></label>
+<label>Password <input type="password" name="password"></label>
+<label>Private key (PEM, instead of a password) <textarea name="key_pem" rows="4" cols="70"></textarea></label>
+<button>Save</button></form></fieldset>
+
+<fieldset><legend>Token from <code>rclone authorize</code></legend>
+<form method="post" action="/remotes/token">{hidden}
+<label>Remote name <input name="name" required></label>
+<label>Type <input name="type" required placeholder="drive, dropbox, onedrive, box, pcloud..."></label>
+<label>Token JSON <textarea name="token" rows="3" cols="70" required></textarea></label>
+<button>Save</button></form></fieldset>
+
+<fieldset><legend>rclone.conf</legend>
+<details><summary>Edit the whole file</summary>
+<form method="post" action="/remotes/raw">{hidden}
+<textarea name="config" rows="16" cols="90">{esc(raw)}</textarea><br>
+<button class="danger">Save rclone.conf</button></form></details></fieldset>"""
+        self.send_html(self.page("Remotes", body, session))
+
+    def remotes_post(self, action: str, form: dict[str, str], session: str):
         name = form.get("name", "").strip()
-        remote_type = form.get("type", "")
-        if not REMOTE_NAME_RE.match(name) or remote_type not in REMOTE_TYPES:
-            return self.sync_page(session, "", '<span class="err">Invalid remote name or type.</span>')
         try:
-            token = json.dumps(json.loads(form.get("token", "")), separators=(",", ":"))
+            if action == "test":
+                error = check_remote(name) if remotes.NAME_RE.match(name) else "invalid remote name"
+                if error:
+                    return self.remotes_page(session, f'<span class="err">{esc(name)}: {esc(error)}</span>')
+                return self.remotes_page(session, f'<span class="ok">{esc(name)} is reachable.</span>')
+            if action == "delete":
+                remotes.delete_remote(name)
+                return self.remotes_page(session, f'<span class="ok">Deleted {esc(name)}.</span>')
+            if action == "oauth-start":
+                OAUTH.start(form.get("provider", ""), name, form.get("client_id", "").strip(), form.get("client_secret", "").strip())
+                return self.redirect("/remotes")
+            if action == "oauth-finish":
+                remote = OAUTH.name
+                values = OAUTH.finish(form.get("callback", ""))
+                error = check_remote(remote)
+                state = f'<span class="err">saved, but the test listing failed: {esc(error)}</span>' if error else '<span class="ok">connected and reachable.</span>'
+                return self.remotes_page(session, f'Remote <code>{esc(remote)}</code> ({esc(values["type"])}) {state}')
+            if action == "oauth-cancel":
+                OAUTH.cancel()
+                return self.redirect("/remotes")
+            if action == "s3":
+                provider = form.get("provider", "")
+                if provider not in remotes.S3_PROVIDERS:
+                    raise ValueError("unknown S3 provider")
+                remotes.set_remote(name, {
+                    "type": "s3",
+                    "provider": provider,
+                    "access_key_id": form.get("access_key_id", "").strip(),
+                    "secret_access_key": form.get("secret_access_key", "").strip(),
+                    "region": form.get("region", "").strip(),
+                    "endpoint": form.get("endpoint", "").strip(),
+                })
+            elif action == "b2":
+                remotes.set_remote(name, {"type": "b2", "account": form.get("account", "").strip(), "key": form.get("key", "").strip()})
+            elif action == "sftp":
+                values = {
+                    "type": "sftp",
+                    "host": form.get("host", "").strip(),
+                    "port": form.get("port", "").strip(),
+                    "user": form.get("user", "").strip(),
+                }
+                if not values["host"] or not values["user"]:
+                    raise ValueError("host and user are required")
+                password, key_pem = form.get("password", ""), form.get("key_pem", "").strip()
+                if not password and not key_pem:
+                    raise ValueError("enter a password or a private key")
+                if password:
+                    values["pass"] = remotes.obscure(password)
+                if key_pem:
+                    values["key_pem"] = key_pem.replace("\r\n", "\n").replace("\n", "\\n")
+                remotes.set_remote(name, values)
+            elif action == "token":
+                kind = form.get("type", "").strip()
+                if not re.fullmatch(r"[a-z0-9]+", kind):
+                    raise ValueError("type is an rclone backend name such as drive or dropbox")
+                token = json.dumps(json.loads(form.get("token", "")), separators=(",", ":"))
+                values = {"type": kind, "token": token}
+                if kind == "drive":
+                    values["scope"] = "drive"
+                remotes.set_remote(name, values)
+            elif action == "raw":
+                remotes.write_raw(form.get("config", ""))
+                return self.remotes_page(session, '<span class="ok">rclone.conf saved.</span>')
+            else:
+                return self.send_error(404)
         except json.JSONDecodeError:
-            return self.sync_page(session, "", '<span class="err">Token is not valid JSON.</span>')
-
-        config = configparser.ConfigParser(interpolation=None)
-        config.optionxform = str
-        if RCLONE_CONF.exists():
-            config.read(RCLONE_CONF)
-        config[name] = {"type": remote_type, "token": token}
-        if remote_type == "drive":
-            config[name]["scope"] = "drive"
-        RCLONE_CONF.parent.mkdir(parents=True, exist_ok=True)
-        with open(RCLONE_CONF, "w") as handle:
-            config.write(handle)
-        RCLONE_CONF.chmod(0o600)
-        self.sync_page(session, "", f'<span class="ok">Remote {esc(name)} saved.</span>')
-
-    def replace_config(self, form: dict[str, str], session: str):
-        RCLONE_CONF.parent.mkdir(parents=True, exist_ok=True)
-        RCLONE_CONF.write_text(form.get("config", "").replace("\r\n", "\n"))
-        RCLONE_CONF.chmod(0o600)
-        self.sync_page(session, "", '<span class="ok">rclone.conf replaced.</span>')
-
-    def test_remote(self, form: dict[str, str], session: str):
-        remote = form.get("remote", "").strip().rstrip(":")
-        if not REMOTE_NAME_RE.match(remote):
-            return self.sync_page(session, "", '<span class="err">Invalid remote name.</span>')
-        error = check_remote(remote)
+            return self.remotes_page(session, '<span class="err">Token is not valid JSON.</span>')
+        except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            return self.remotes_page(session, f'<span class="err">{esc(exc)}</span>')
+        error = check_remote(name)
         if error:
-            return self.sync_page(session, "", f'<span class="err">{esc(remote)}: {esc(error)}</span>')
-        self.sync_page(session, "", f'<span class="ok">{esc(remote)} is reachable.</span>')
+            return self.remotes_page(session, f'<span class="err">Saved {esc(name)}, but the test listing failed: {esc(error)}</span>')
+        self.remotes_page(session, f'<span class="ok">Saved {esc(name)}; it is reachable.</span>')
+
+    # ---------------------------------------------------------------- pod
+
+    def pod_page(self, session: str, message: str):
+        info = pod.info()
+        hidden = f'<input type="hidden" name="csrf" value="{csrf_for(session)}">'
+        rows = [
+            ("Pod", info["pod_id"] or "not on RunPod"),
+            ("Data center", info["datacenter"]),
+            ("Host", info["hostname"]),
+            ("GPUs / CPUs", f'{info["gpu_count"] or "?"} / {info["cpu_count"] or "?"}'),
+            ("CUDA / PyTorch", f'{info["cuda_version"] or "?"} / {info["pytorch_version"] or "?"}'),
+            ("Public IP", info["public_ip"] or "none (proxy only)"),
+            ("TCP ports", ", ".join(f"{k} → {v}" for k, v in info["tcp_ports"].items()) or "none"),
+            ("Network volume", info["volume_id"] or "none: /workspace is this pod's own volume and is deleted with the pod"),
+            ("SSH keys", str(info["ssh_keys"])),
+        ]
+        table = "".join(f"<tr><th>{esc(k)}</th><td>{esc(v)}</td></tr>" for k, v in rows)
+        links = ""
+        if info["dashboard_url"]:
+            links += f'<p>Dashboard: <a href="{esc(info["dashboard_url"])}">{esc(info["dashboard_url"])}</a></p>'
+        commands = info["commands"]
+        if commands:
+            links += (
+                f'<p>SSH:</p><pre>{esc(commands["ssh"])}</pre>'
+                f'<p>Pull every training run to your machine:</p><pre>{esc(commands["pull_runs"])}</pre>'
+                f'<p>Push a dataset folder:</p><pre>{esc(commands["push_dataset"])}</pre>'
+            )
+        else:
+            links += '<p class="muted">No public SSH port. Expose 22/tcp on the pod with a public IP to get SSH and rsync commands.</p>'
+        if info["can_control"]:
+            controls = (
+                f'<form method="post" action="/pod/restart">{hidden}<button>Restart container</button></form>'
+                '<p class="muted">Restarts this container: running training stops, /workspace is kept.</p>'
+                f'<form method="post" action="/pod/stop">{hidden}<button class="danger">Stop pod</button></form>'
+                '<p class="muted">Stops GPU billing. The container disk is reset; /workspace is kept for a later start.</p>'
+            )
+        else:
+            controls = '<p class="muted">RUNPOD_API_KEY is not available, so the pod cannot be controlled from here.</p>'
+        msg = f"<p>{message}</p>" if message else ""
+        body = f"""{msg}
+<fieldset><legend>Pod</legend><table>{table}</table></fieldset>
+<fieldset><legend>Connect</legend>{links}</fieldset>
+<fieldset><legend>Control</legend>{controls}</fieldset>"""
+        self.send_html(self.page("Pod", body, session))
+
+    def pod_action(self, action: str, session: str):
+        try:
+            status = pod.action(action)
+        except (ValueError, RuntimeError) as exc:
+            return self.pod_page(session, f'<span class="err">{esc(exc)}</span>')
+        self.pod_page(session, f'<span class="ok">{esc(action)} requested: {esc(status)}.</span>')
 
     # ---------------------------------------------------------------- datasets
 
@@ -1104,7 +1359,7 @@ workspace (rclone pull, runpodctl, scp) can be imported from the file browser wi
             f'<select name="remote">{remote_options}</select></label>'
             f'<label>Remote folder <input name="remote_path" size="50" value="ai-toolkit/datasets"></label>'
             if remotes
-            else '<p class="muted">No rclone remotes configured. Add Google Drive or Dropbox on <a href="/sync">Cloud sync</a> to export there.</p>'
+            else '<p class="muted">No rclone remotes configured. Add Google Drive, Dropbox, S3 or SFTP on <a href="/remotes">Remotes</a> to export there.</p>'
         )
         notes = "".join(f"<li>{esc(n)}</li>" for n in plan.notes)
         errors = "".join(f'<li class="err">{esc(e)}</li>' for e in plan.errors)
@@ -1215,15 +1470,21 @@ workspace (rclone pull, runpodctl, scp) can be imported from the file browser wi
 
 def main():
     ROOT.mkdir(parents=True, exist_ok=True)
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
     server.daemon_threads = True
     bar = "=" * 64
-    lines = [bar, f" Workspace file server on port {PORT}, serving {ROOT}"]
+    lines = [bar, f" Workspace Hub on {HOST}:{PORT}{BASE_PATH or ''}, serving {ROOT}"]
     if PASSWORD_GENERATED:
-        lines.append(f" Password: {PASSWORD}")
-        lines.append(" (generated for this container; set FILES_PASSWORD to choose one)")
+        lines.append(f" Password (dashboard, AI Toolkit, hub): {PASSWORD}")
+        lines.append(" (generated for this container; set ACCESS_PASSWORD to choose one)")
     else:
-        lines.append(" Password: from FILES_PASSWORD")
+        lines.append(" Password: from ACCESS_PASSWORD")
+    dashboard = pod.proxy_url(pod.DASHBOARD_PORT)
+    if dashboard:
+        lines.append(f" Dashboard: {dashboard}")
+    ssh = pod.ssh_target()
+    if ssh:
+        lines.append(f" SSH: ssh root@{ssh[0]} -p {ssh[1]}")
     lines.append(bar)
     print("\n".join(lines), flush=True)
     server.serve_forever()

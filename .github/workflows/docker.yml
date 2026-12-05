@@ -1,0 +1,100 @@
+name: Build and publish image
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+    inputs:
+      aitk_repo:
+        description: AI Toolkit git URL baked into the image (empty = upstream ostris/ai-toolkit)
+        required: false
+        default: ""
+      aitk_ref:
+        description: Branch, tag or commit to bake in (empty = main)
+        required: false
+        default: ""
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    outputs:
+      image: ${{ steps.name.outputs.image }}
+      sha_tag: ${{ steps.name.outputs.image }}:sha-${{ steps.name.outputs.short_sha }}
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune --all --force
+          df -h /
+
+      - uses: actions/checkout@v4
+
+      - name: Image name
+        id: name
+        run: |
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tags and labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.name.outputs.image }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=sha-,format=short
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            CACHEBUST=${{ github.run_id }}-${{ github.run_attempt }}
+            AITK_REPO=${{ inputs.aitk_repo }}
+            AITK_REF=${{ inputs.aitk_ref }}
+          secrets: |
+            aitk_git_token=${{ secrets.AITK_GIT_TOKEN }}
+
+  runpod-template:
+    needs: build
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    env:
+      RUNPOD_API_KEY: ${{ secrets.RUNPOD_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Update RunPod template to the new image
+        if: env.RUNPOD_API_KEY != ''
+        run: python3 runpod/sync_template.py --image "${{ needs.build.outputs.sha_tag }}"
+
+      - name: RunPod template not updated
+        if: env.RUNPOD_API_KEY == ''
+        run: echo "::notice::RUNPOD_API_KEY secret is not set; the RunPod template was not updated."

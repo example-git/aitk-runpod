@@ -22,34 +22,36 @@ setup_ssh() {
 
 export_env_vars() {
     echo "Exporting environment variables..."
-    printenv | grep -E '^RUNPOD_|^PATH=|^_=|^HF_|^AI_TOOLKIT_' | awk -F = '{ print "export " $1 "=\"" $2 "\"" }' >> /etc/rp_environment
+    printenv | grep -E '^RUNPOD_|^PATH=|^_=|^HF_|^AI_TOOLKIT_|^RCLONE_CONFIG=|^CUDA_VERSION=|^PYTORCH_VERSION=|^AITK_DIR=|^WORKSPACE=' \
+        | awk -F = '{ print "export " $1 "=\"" $2 "\"" }' >> /etc/rp_environment
     echo "export PATH=\"$AITK_DIR/.venv/bin:\$PATH\"" >> /etc/rp_environment
     echo 'source /etc/rp_environment' >> ~/.bashrc
 }
 
-setup_rclone() {
-    if [[ -n "$RCLONE_CONF_B64" ]]; then
-        local conf="${RCLONE_CONFIG:-$HOME/.config/rclone/rclone.conf}"
-        mkdir -p "$(dirname "$conf")"
-        echo "$RCLONE_CONF_B64" | base64 -d > "$conf"
-        chmod 600 "$conf"
-        echo "rclone config written to $conf"
-    fi
-    unset RCLONE_CONF_B64
-}
-
-start_file_server() {
-    local password="$FILES_PASSWORD" generated=0
+start_hub() {
+    # one password for dashboard, toolkit and hub: ACCESS_PASSWORD, else RunPod's JUPYTER_PASSWORD, else random
+    local password="${ACCESS_PASSWORD:-$JUPYTER_PASSWORD}" generated=0
     if [[ -z "$password" ]]; then
         password="$(openssl rand -base64 18 | tr -d '/+=')"
         generated=1
     fi
-    unset FILES_PASSWORD
+    unset ACCESS_PASSWORD JUPYTER_PASSWORD
     (
-        export FILES_PASSWORD="$password" FILES_PASSWORD_GENERATED="$generated"
+        export ACCESS_PASSWORD="$password" ACCESS_PASSWORD_GENERATED="$generated"
+        export HUB_ROOT="${HUB_ROOT:-$WORKSPACE}" HUB_HOST=127.0.0.1 HUB_PORT=8686 HUB_BASE_PATH=/hub
         while true; do
-            FILES_ROOT="${FILES_ROOT:-$WORKSPACE}" python3 -u /opt/fileserver/fileserver.py || true
-            echo "file server exited, restarting in 2s"
+            python3 -u /opt/hub/hub.py || true
+            echo "workspace hub exited, restarting in 2s"
+            sleep 2
+        done
+    ) &
+}
+
+start_nginx() {
+    (
+        while true; do
+            nginx -g 'daemon off;' || true
+            echo "nginx exited, restarting in 2s"
             sleep 2
         done
     ) &
@@ -57,16 +59,23 @@ start_file_server() {
 
 echo "Pod Started"
 
-mkdir -p "$WORKSPACE" "$HF_HOME"
+# rclone remotes added on the hub's Remotes page live on the volume and survive restarts
+export RCLONE_CONFIG="${RCLONE_CONFIG:-$WORKSPACE/.config/rclone/rclone.conf}"
+mkdir -p "$WORKSPACE" "$HF_HOME" "$(dirname "$RCLONE_CONFIG")"
+chmod 700 "$(dirname "$RCLONE_CONFIG")"
 setup_ssh
 export_env_vars
+
+# dashboard and hub come up first so files are reachable while the toolkit updates
+start_hub
+start_nginx
+# the pod-scoped API key is only needed by the hub's pod controls
+unset RUNPOD_API_KEY
 
 python3 "$AITK" update
 unset AITK_GIT_TOKEN AITK_GIT_USER
 
 python3 "$AITK" link-workspace
-setup_rclone
-start_file_server
 
 echo "Starting AI Toolkit UI..."
 exec python3 "$AITK" launch
