@@ -378,7 +378,9 @@ class Handler(BaseHTTPRequestHandler):
         return token
 
     def secure_cookie(self) -> bool:
-        return self.headers.get("X-Forwarded-Proto", "").lower() == "https"
+        proto = self.headers.get("X-Forwarded-Proto", "").lower()
+        host = self.headers.get("Host", "").split(":")[0].lower()
+        return proto == "https" or host.endswith(".proxy.runpod.net")
 
     def security_headers(self):
         self.send_header("X-Frame-Options", "DENY")
@@ -528,7 +530,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/logout":
             with SESSIONS_LOCK:
                 SESSIONS.pop(session, None)
-            return self.redirect("/login", {"Set-Cookie": "hub_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"})
+            cookie = "hub_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
+            if self.secure_cookie():
+                cookie += "; Secure"
+            return self.redirect("/login", {"Set-Cookie": cookie})
         if path == "/sync/run":
             return self.start_transfer(form, session)
         if path.startswith("/jobs/stop/"):
