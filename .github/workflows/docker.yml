@@ -33,9 +33,6 @@ jobs:
       image: ${{ steps.name.outputs.image }}
       sha_tag: ${{ steps.name.outputs.image }}:sha-${{ steps.name.outputs.short_sha }}
     steps:
-      - name: Free unused runner SDKs
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
-
       - uses: actions/checkout@v4
 
       - name: Image name
