@@ -1,4 +1,4 @@
-"""RunPod pod environment for the Workspace Hub and dashboard.
+"""RunPod pod environment for AI-Toolkit Workspace.
 
 Reads the variables RunPod injects into every pod (RUNPOD_POD_ID, RUNPOD_DC_ID, RUNPOD_POD_HOSTNAME,
 RUNPOD_GPU_COUNT, RUNPOD_CPU_COUNT, RUNPOD_PUBLIC_IP, RUNPOD_TCP_PORT_<port>, RUNPOD_VOLUME_ID,
@@ -64,10 +64,12 @@ def info() -> dict:
     commands = {}
     if ssh:
         ip, port = ssh
+        # Use `-l root` instead of `root@ip`: Cloudflare's email-obfuscation filter on
+        # *.proxy.runpod.net rewrites `user@host` in HTML responses to `[email protected]`.
         commands = {
-            "ssh": f"ssh root@{ip} -p {port}",
-            "pull_runs": f"rsync -avP -e 'ssh -p {port}' root@{ip}:{workspace_output} ./aitk-output/",
-            "push_dataset": f"rsync -avP -e 'ssh -p {port}' ./my_dataset/ root@{ip}:/workspace/ai-toolkit/datasets/my_dataset/",
+            "ssh": f"ssh -l root -p {port} {ip}",
+            "pull_runs": f"rsync -avP -e 'ssh -l root -p {port}' {ip}:{workspace_output} ./aitk-output/",
+            "push_dataset": f"rsync -avP -e 'ssh -l root -p {port}' ./my_dataset/ {ip}:/workspace/ai-toolkit/datasets/my_dataset/",
         }
     return {
         "pod_id": env("RUNPOD_POD_ID"),

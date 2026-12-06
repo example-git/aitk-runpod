@@ -1,4 +1,4 @@
-"""rclone remote management for the Workspace Hub: config file edits and in-browser OAuth.
+"""rclone remote management for AI-Toolkit Workspace: config file edits, default sync dirs, and in-browser OAuth.
 
 OAuth without a local rclone: `rclone authorize <type> --auth-no-open-browser` runs inside the pod
 and listens on 127.0.0.1:53682. Its /auth?state=... URL redirects to the provider's sign-in page,
@@ -17,6 +17,21 @@ import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+
+DEFAULT_SYNC_DIR = "ai-toolkit"
+DEFAULT_DIR_KEY = "aitk_default_dir"
+
+
+def rclone_bin() -> str:
+    """Return the full path to the /workspace rclone binary so RunPod's /usr/bin/rclone overwrite cannot shadow it."""
+    env_bin = os.environ.get("RCLONE_BIN", "").strip()
+    workspace_bin = str(Path(os.environ.get("WORKSPACE", "/workspace")) / ".local" / "bin" / "rclone")
+    for candidate in (env_bin, workspace_bin, "/workspace/.local/bin/rclone", "/usr/local/bin/rclone", "/opt/rclone/rclone"):
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return os.path.abspath(candidate)
+    return workspace_bin
+
+
 OAUTH_HOST = "127.0.0.1"
 OAUTH_PORT = 53682
 OAUTH_TIMEOUT = 15 * 60
@@ -26,16 +41,23 @@ PASTE_START = "Paste the following into your remote machine --->"
 PASTE_END = "<---End paste"
 
 OAUTH_PROVIDERS = {
-    "drive": {"label": "Google Drive", "extra": {"scope": "drive"}},
-    "dropbox": {"label": "Dropbox", "extra": {}},
-    "box": {"label": "Box", "extra": {}},
+    "drive": {"label": "Google Drive", "default_name": "gdrive", "extra": {"scope": "drive"}},
+    "dropbox": {"label": "Dropbox", "default_name": "dropbox", "extra": {}},
+    "box": {"label": "Box", "default_name": "box", "extra": {}},
 }
 S3_PROVIDERS = {
-    "AWS": "Amazon S3",
-    "Cloudflare": "Cloudflare R2",
-    "Wasabi": "Wasabi",
-    "Other": "Other S3-compatible",
+    "Cloudflare": {"label": "Cloudflare R2", "default_name": "r2", "region": "auto", "endpoint_hint": "https://<account>.r2.cloudflarestorage.com"},
+    "AWS": {"label": "Amazon S3", "default_name": "s3", "region": "us-east-1", "endpoint_hint": ""},
+    "Wasabi": {"label": "Wasabi", "default_name": "wasabi", "region": "us-east-1", "endpoint_hint": "https://s3.wasabisys.com"},
+    "Other": {"label": "Other S3-compatible", "default_name": "s3", "region": "auto", "endpoint_hint": "https://s3.example.com"},
 }
+
+
+def clean_sync_dir(value: str | None) -> str:
+    if value is None:
+        return DEFAULT_SYNC_DIR
+    cleaned = value.strip().replace("\\", "/").strip("/")
+    return cleaned
 
 
 def config_path() -> Path:
@@ -69,11 +91,65 @@ def remotes() -> list[tuple[str, str]]:
     return [(name, config[name].get("type", "?")) for name in config.sections()]
 
 
-def set_remote(name: str, values: dict[str, str]):
+def remote_details() -> list[dict[str, str]]:
+    config = _load()
+    items: list[dict[str, str]] = []
+    for name in config.sections():
+        sec = config[name]
+        raw_dir = sec.get(DEFAULT_DIR_KEY)
+        default_dir = clean_sync_dir(raw_dir) if raw_dir is not None else DEFAULT_SYNC_DIR
+        items.append({
+            "name": name,
+            "type": sec.get("type", "?"),
+            "default_dir": default_dir,
+        })
+    return items
+
+
+def default_dir_for(name: str) -> str:
+    config = _load()
+    if name in config:
+        raw_dir = config[name].get(DEFAULT_DIR_KEY)
+        if raw_dir is not None:
+            return clean_sync_dir(raw_dir)
+    return DEFAULT_SYNC_DIR
+
+
+def remote_subpath(remote_name: str, local_rel: str) -> str:
+    """Map a workspace-relative path (e.g. 'ai-toolkit/output/run1') onto a remote's default_dir without doubling 'ai-toolkit/'."""
+    base = default_dir_for(remote_name)
+    rel = local_rel.strip().replace("\\", "/").strip("/")
+    if not rel:
+        return base
+    if base and (base == "ai-toolkit" or base.endswith("/ai-toolkit")):
+        if rel == "ai-toolkit":
+            return base
+        if rel.startswith("ai-toolkit/"):
+            rel = rel[len("ai-toolkit/"):]
+    return f"{base}/{rel}".strip("/") if base else rel
+
+
+def set_remote(name: str, values: dict[str, str], default_dir: str | None = None):
     if not NAME_RE.match(name):
         raise ValueError("remote names use letters, digits, '_', '-' and '.'")
     config = _load()
-    config[name] = {k: v for k, v in values.items() if v != ""}
+    preserved_dir = config[name].get(DEFAULT_DIR_KEY) if name in config else None
+    merged = {k: v for k, v in values.items() if v != ""}
+    if default_dir is not None:
+        merged[DEFAULT_DIR_KEY] = clean_sync_dir(default_dir)
+    elif DEFAULT_DIR_KEY not in merged:
+        merged[DEFAULT_DIR_KEY] = clean_sync_dir(preserved_dir) if preserved_dir is not None else DEFAULT_SYNC_DIR
+    config[name] = merged
+    _save(config)
+
+
+def set_default_dir(name: str, default_dir: str):
+    if not NAME_RE.match(name):
+        raise ValueError("invalid remote name")
+    config = _load()
+    if name not in config:
+        raise ValueError(f"remote {name!r} not found")
+    config[name][DEFAULT_DIR_KEY] = clean_sync_dir(default_dir)
     _save(config)
 
 
@@ -97,9 +173,25 @@ def write_raw(text: str):
     tmp.replace(path)
 
 
+def transfer_flags(remote: str) -> list[str]:
+    """Per-backend rclone tuning flags for fast bulk dataset & checkpoint transfers."""
+    kind = dict(remotes()).get(remote, "")
+    if kind == "dropbox":
+        # Dropbox serializes namespace commits; batching 64 parallel upload sessions into one
+        # finish_batch commit speeds up small-file dataset syncs ~15-20x over rclone's default --transfers 4.
+        return ["--transfers", "64", "--checkers", "32", "--dropbox-batch-mode", "sync", "--dropbox-batch-size", "64", "--dropbox-chunk-size", "128M"]
+    if kind == "drive":
+        # Google Drive caps file creation at ~2-3 files/s globally, so keep --transfers modest,
+        # use large chunks for safetensors checkpoints, and use --fast-list to cut API calls.
+        return ["--transfers", "8", "--checkers", "16", "--drive-chunk-size", "128M", "--fast-list"]
+    if kind in ("s3", "b2"):
+        return ["--transfers", "32", "--checkers", "32", "--fast-list"]
+    return ["--transfers", "16", "--checkers", "16"]
+
+
 def obscure(secret: str) -> str:
     """rclone's reversible obscuring, required for password fields such as sftp `pass`."""
-    out = subprocess.run(["rclone", "obscure", "-"], input=secret, capture_output=True, text=True, timeout=30)
+    out = subprocess.run([rclone_bin(), "obscure", "-"], input=secret, capture_output=True, text=True, timeout=30)
     if out.returncode != 0:
         raise RuntimeError(out.stderr.strip() or "rclone obscure failed")
     return out.stdout.strip()
@@ -113,6 +205,7 @@ class OAuthFlow:
         self.proc: subprocess.Popen | None = None
         self.provider = ""
         self.name = ""
+        self.default_dir = DEFAULT_SYNC_DIR
         self.client_id = ""
         self.client_secret = ""
         self.sign_in_url = ""
@@ -124,6 +217,19 @@ class OAuthFlow:
 
     def active(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
+
+    def state_dict(self) -> dict:
+        if not self.active() or not self.sign_in_url:
+            return {"active": False}
+        label = OAUTH_PROVIDERS.get(self.provider, {}).get("label", self.provider)
+        return {
+            "active": True,
+            "provider": self.provider,
+            "label": label,
+            "name": self.name,
+            "default_dir": self.default_dir,
+            "sign_in_url": self.sign_in_url,
+        }
 
     def _reader(self, proc: subprocess.Popen):
         collecting = False
@@ -153,7 +259,7 @@ class OAuthFlow:
             proc.terminate()
             self.error = "sign-in timed out"
 
-    def start(self, provider: str, name: str, client_id: str = "", client_secret: str = ""):
+    def start(self, provider: str, name: str, client_id: str = "", client_secret: str = "", default_dir: str = DEFAULT_SYNC_DIR):
         if provider not in OAUTH_PROVIDERS:
             raise ValueError(f"unsupported provider {provider!r}")
         if not NAME_RE.match(name):
@@ -162,11 +268,12 @@ class OAuthFlow:
             raise ValueError("enter both client ID and client secret, or neither")
         with self.lock:
             self.cancel()
-            cmd = ["rclone", "authorize", provider]
+            cmd = [rclone_bin(), "authorize", provider]
             if client_id:
                 cmd += [client_id, client_secret]
             cmd.append("--auth-no-open-browser")
             self.provider, self.name = provider, name
+            self.default_dir = clean_sync_dir(default_dir)
             self.client_id, self.client_secret = client_id, client_secret
             self.sign_in_url = self.local_url = self.token = self.error = ""
             self.output = []
@@ -196,7 +303,7 @@ class OAuthFlow:
                 raise RuntimeError(f"unexpected reply from rclone's sign-in listener (HTTP {resp.status})")
             self.sign_in_url = location
 
-    def finish(self, callback_url: str) -> dict[str, str]:
+    def finish(self, callback_url: str, default_dir: str | None = None) -> dict[str, str]:
         """Replay the provider's redirect against the pod's listener; returns the remote's config values."""
         with self.lock:
             if not self.active():
@@ -229,8 +336,9 @@ class OAuthFlow:
                 values["client_id"] = self.client_id
                 values["client_secret"] = self.client_secret
             name = self.name
+            final_dir = clean_sync_dir(default_dir) if default_dir is not None else self.default_dir
             self.proc = None
-        set_remote(name, values)
+        set_remote(name, values, default_dir=final_dir)
         return values
 
     def cancel(self):

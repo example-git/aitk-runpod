@@ -47,13 +47,18 @@ RUN curl -fsSL https://deb.nodesource.com/setup_24.x -o /tmp/nodesource_setup.sh
     apt-get clean && \
     rm -rf /var/lib/apt/lists/* /tmp/nodesource_setup.sh
 
-# runpodctl is pinned: cli.runpod.net installs the newest release, which can ship without binaries
+# Install rclone to /usr/local/bin/rclone (RunPod's container runtime bind-mounts an old
+# host /usr/bin/rclone v1.58 over /usr/bin/rclone at pod boot).
+ARG RCLONE_VERSION=v1.76.0
 ARG RUNPODCTL_VERSION=v3.1.1
-RUN curl -fsSL https://rclone.org/install.sh | bash && \
+RUN curl -fsSL "https://downloads.rclone.org/${RCLONE_VERSION}/rclone-${RCLONE_VERSION}-linux-amd64.zip" -o /tmp/rclone.zip && \
+    unzip -qj /tmp/rclone.zip "*/rclone" -d /usr/local/bin && \
+    chmod +x /usr/local/bin/rclone && \
+    rm -f /tmp/rclone.zip && \
     curl -fsSL -o /usr/local/bin/runpodctl \
         "https://github.com/runpod/runpodctl/releases/download/${RUNPODCTL_VERSION}/runpodctl-linux-amd64" && \
     chmod +x /usr/local/bin/runpodctl && \
-    rclone version && runpodctl version
+    /usr/local/bin/rclone version && /usr/local/bin/runpodctl version
 
 COPY aitk.py /opt/aitk/aitk.py
 
@@ -75,12 +80,12 @@ RUN UV_NO_CACHE=1 PIP_NO_CACHE_DIR=1 npm_config_cache=/tmp/npm-cache \
     python3 /opt/aitk/aitk.py install && \
     rm -rf /tmp/npm-cache /root/.cache/uv /root/.cache/pip /root/.npm
 
-COPY hub.py dataset_import.py dataset_export.py remotes.py pod.py /opt/hub/
+COPY hub.py dataset_import.py dataset_export.py remotes.py pod.py ensure_rclone.sh /opt/hub/
 COPY nginx/aitk.conf /etc/nginx/conf.d/aitk.conf
 COPY nginx/dashboard.html /opt/dashboard/index.html
 COPY supervisord.conf /etc/supervisor/supervisord.conf
 COPY start.sh /start.sh
-RUN chmod +x /start.sh && nginx -t
+RUN chmod +x /start.sh /opt/hub/ensure_rclone.sh && nginx -t
 
 # 8080 dashboard (nginx: AI Toolkit UI + Workspace Hub behind one login), 22 SSH.
 # The toolkit (8675) and hub (127.0.0.1:8686) are internal.

@@ -92,10 +92,10 @@ export_env_vars() {
     : > /etc/rp_environment
     chmod 600 /etc/rp_environment
     while IFS='=' read -r name val; do
-        [[ "$name" =~ ^(RUNPOD_|PATH$|_=$|HF_|HUGGING_FACE_HUB_TOKEN$|WANDB_|CIVITAI_|AI_TOOLKIT_|RCLONE_CONFIG$|CUDA_VERSION$|PYTORCH_VERSION$|AITK_DIR$|WORKSPACE$) ]] || continue
+        [[ "$name" =~ ^(RUNPOD_|PATH$|_=$|HF_|HUGGING_FACE_HUB_TOKEN$|WANDB_|CIVITAI_|AI_TOOLKIT_|RCLONE_CONFIG$|RCLONE_BIN$|CUDA_VERSION$|PYTORCH_VERSION$|AITK_DIR$|WORKSPACE$) ]] || continue
         printf 'export %s=%q\n' "$name" "$val" >> /etc/rp_environment
     done < <(printenv)
-    printf 'export PATH="%s/.venv/bin:$PATH"\n' "$AITK_DIR" >> /etc/rp_environment
+    printf 'export PATH="%s/.local/bin:%s/.venv/bin:$PATH"\n' "$WORKSPACE" "$AITK_DIR" >> /etc/rp_environment
     grep -qxF 'source /etc/rp_environment' ~/.bashrc 2>/dev/null || echo 'source /etc/rp_environment' >> ~/.bashrc
 }
 
@@ -115,10 +115,15 @@ echo "Pod Started"
 
 normalize_preset_envs
 
-# rclone remotes added on the hub's Remotes page live on the volume and survive restarts
+# rclone remotes and the rclone binary itself live on /workspace so RunPod's
+# host /usr/bin/rclone v1.58 bind-mount overwrite never touches us
 export RCLONE_CONFIG="${RCLONE_CONFIG:-$WORKSPACE/.config/rclone/rclone.conf}"
-mkdir -p "$WORKSPACE" "$HF_HOME" "$(dirname "$RCLONE_CONFIG")"
+export RCLONE_BIN="${RCLONE_BIN:-$WORKSPACE/.local/bin/rclone}"
+export PATH="$WORKSPACE/.local/bin:$PATH"
+mkdir -p "$WORKSPACE" "$WORKSPACE/.local/bin" "$HF_HOME" "$(dirname "$RCLONE_CONFIG")"
 chmod 700 "$(dirname "$RCLONE_CONFIG")"
+
+/opt/hub/ensure_rclone.sh
 
 setup_ssh
 export_env_vars
@@ -126,6 +131,17 @@ setup_hub_env
 
 # link persistent workspace directories immediately so the hub sees them while aitk updates on first start
 python3 "$AITK" link-workspace
+
+# Create seekable log files for supervisorctl tail AND stream them to container stdout
+# so RunPod's web console log viewer still receives realtime output.
+mkdir -p /var/log/supervisor
+touch /var/log/supervisor/{sshd,hub,nginx,aitk-init,aitk}.log
+tail -qF -n +1 \
+    /var/log/supervisor/sshd.log \
+    /var/log/supervisor/hub.log \
+    /var/log/supervisor/nginx.log \
+    /var/log/supervisor/aitk-init.log \
+    /var/log/supervisor/aitk.log >&1 &
 
 echo "Starting supervisord (sshd, hub, nginx, aitk)..."
 exec /usr/bin/supervisord -c /etc/supervisor/supervisord.conf

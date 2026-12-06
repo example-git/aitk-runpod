@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Workspace Hub: password-protected pages for files, datasets and cloud sync of the pod workspace.
+"""AI-Toolkit Workspace: password-protected pages & APIs for files, datasets, cloud sync, and pod logs.
 
 Environment:
   ACCESS_PASSWORD           shared login password (start.sh generates one when unset)
@@ -11,7 +11,6 @@ Environment:
   RCLONE_CONFIG             rclone config path (rclone's own variable)
 """
 
-import configparser
 import hashlib
 import hmac
 import html
@@ -32,15 +31,22 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-import dataset_import as datasets
 import dataset_export
+import dataset_import as datasets
 import pod
 import remotes
 
+BRAND = "AI-Toolkit Workspace"
 OAUTH = remotes.OAuthFlow()
 
 BLANK_PRESETS = {"", "none", "null", "unset", "<unset>", "<optional>", "<none>"}
 UNRESOLVED_SECRET_RE = re.compile(r"^\$?\{\{\s*(?:RUNPOD_SECRET_)?[A-Za-z0-9_.\-]+\s*\}\}$")
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+RCLONE_PCT_RE = re.compile(r",\s*(\d{1,3})%\s*,")
+EXTRACT_PCT_RE = re.compile(r"extracted\s+(\d+)\s*/\s*(\d+)", re.IGNORECASE)
+SUPERVISOR_SERVICES = ("aitk", "hub", "nginx", "sshd", "aitk-init")
+SUPERVISOR_LOG_DIR = Path("/var/log/supervisor")
+SUPERVISOR_CONF = "/etc/supervisor/supervisord.conf"
 
 
 def _clean_password() -> str:
@@ -71,22 +77,180 @@ JOBS: dict[str, dict] = {}
 JOBS_LOCK = threading.Lock()
 
 CSS = """
-body{font-family:system-ui,sans-serif;margin:0;background:#111;color:#ddd}
-header{display:flex;gap:1.2em;align-items:center;padding:.7em 1.2em;background:#1c1c1c;border-bottom:1px solid #333}
-header form{margin-left:auto}
-main{padding:1em 1.2em}
-a{color:#7ab7ff;text-decoration:none}a:hover{text-decoration:underline}
-table{border-collapse:collapse;width:100%}
-td,th{padding:.35em .6em;border-bottom:1px solid #2a2a2a;text-align:left;white-space:nowrap}
-td.name{white-space:normal;word-break:break-all;width:100%}
-th{color:#999;font-weight:500}
-.muted{color:#888}.err{color:#ff7b7b}.ok{color:#7bd88f}
-input,select,textarea,button{background:#1c1c1c;color:#ddd;border:1px solid #444;border-radius:4px;padding:.35em .5em;font:inherit}
-button{cursor:pointer}button.danger{border-color:#a33}
-fieldset{border:1px solid #333;border-radius:6px;margin:0 0 1.2em;padding:.8em 1em}
-label{display:block;margin:.4em 0}
-pre{background:#0b0b0b;border:1px solid #333;padding:.8em;overflow:auto;max-height:70vh;white-space:pre-wrap}
-.crumbs a{margin:0 .15em}.actions a{margin-right:.8em}
+:root{
+  --bg:#0d0d11;--panel:#15151b;--panel-2:#1c1c24;--border:#282833;--border-hi:#3a3a4a;
+  --text:#e6e6ed;--muted:#8d8d9e;--accent:#5b9dff;--accent-bg:rgba(91,157,255,.14);
+  --ok:#4ade80;--ok-bg:rgba(74,222,128,.12);--err:#f87171;--err-bg:rgba(248,113,113,.12);
+  --warn:#fbbf24;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font:13.5px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+code,pre,.mono{font-family:var(--mono);font-size:12.5px}
+code{background:var(--panel-2);padding:1px 5px;border-radius:4px;border:1px solid var(--border)}
+header.standalone-hdr{display:flex;gap:14px;align-items:center;height:40px;padding:0 16px;background:#131318;border-bottom:1px solid var(--border);position:sticky;top:0;z-index:20}
+html.in-iframe header.standalone-hdr{display:none!important}
+header.standalone-hdr .brand{font-weight:600;color:#fff;margin-right:8px;letter-spacing:-.01em}
+header.standalone-hdr nav{display:flex;gap:4px;margin:0 auto}
+header.standalone-hdr nav a{color:var(--muted);padding:4px 10px;border-radius:6px;font-weight:500;font-size:12.5px;text-decoration:none}
+header.standalone-hdr nav a:hover{color:var(--text);background:var(--panel-2)}
+header.standalone-hdr nav a.active{color:#fff;background:var(--accent-bg);box-shadow:inset 0 0 0 1px rgba(91,157,255,.35)}
+header.standalone-hdr form{margin:0}
+main.wrap{max-width:1260px;margin:0 auto;padding:16px 20px 40px}
+.toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:8px 12px;background:var(--panel);border:1px solid var(--border);border-radius:8px;margin-bottom:12px}
+.toolbar .spacer{flex:1 1 auto}
+.crumbs{display:flex;flex-wrap:wrap;align-items:center;gap:4px;font-size:13px}
+.crumbs a,.crumbs span.cur{padding:2px 6px;border-radius:5px}
+.crumbs a:hover{background:var(--panel-2);text-decoration:none}
+.crumbs .sep{color:var(--muted);user-select:none}
+.pills{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
+.pill{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:500;background:var(--panel-2);color:var(--muted);border:1px solid var(--border);text-decoration:none;cursor:pointer;transition:border-color .12s,color .12s,background .12s}
+.pill:hover{color:var(--text);border-color:var(--border-hi);text-decoration:none}
+.pill.active,.pill.accent{color:var(--accent);background:var(--accent-bg);border-color:rgba(91,157,255,.35)}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:14px 16px;margin-bottom:14px}
+.card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
+.card-title{margin:0;font-size:13.5px;font-weight:600;color:#fff;display:flex;align-items:center;gap:8px}
+.grid-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:14px}
+.muted{color:var(--muted)}
+.ok{color:var(--ok)}
+.err{color:var(--err)}
+.banner{padding:9px 12px;border-radius:8px;margin-bottom:12px;border:1px solid var(--border);background:var(--panel-2);font-size:13px;display:flex;align-items:center;justify-content:space-between;gap:10px}
+.banner.ok-b{background:var(--ok-bg);border-color:rgba(74,222,128,.3);color:#bbf7d0}
+.banner.err-b{background:var(--err-bg);border-color:rgba(248,113,113,.3);color:#fecaca}
+input:not([type=checkbox]):not([type=radio]),select,textarea{background:#0f0f14;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 9px;font:inherit;outline:none;transition:border-color .12s}
+input:not([type=checkbox]):not([type=radio]):focus,select:focus,textarea:focus{border-color:var(--accent);box-shadow:0 0 0 2px rgba(91,157,255,.18)}
+input[type=file]{padding:5px;background:var(--panel-2)}
+button,.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;background:var(--panel-2);color:var(--text);border:1px solid var(--border-hi);border-radius:6px;padding:5px 11px;font:500 12.5px/1.3 inherit;cursor:pointer;text-decoration:none;white-space:nowrap;transition:background .12s,border-color .12s}
+button:hover,.btn:hover{background:#252530;border-color:#4b4b60;text-decoration:none}
+button.primary,.btn.primary{background:#2563eb;border-color:#3b82f6;color:#fff}
+button.primary:hover,.btn.primary:hover{background:#1d4ed8}
+button.danger,.btn.danger{color:#fca5a5;border-color:rgba(248,113,113,.4);background:rgba(248,113,113,.08)}
+button.danger:hover,.btn.danger:hover{background:rgba(248,113,113,.18)}
+button.sm,.btn.sm{padding:3px 8px;font-size:11.5px;border-radius:5px}
+button:disabled{opacity:.45;cursor:not-allowed}
+.form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;align-items:end}
+.field{display:flex;flex-direction:column;gap:4px}
+.field > span.lbl{font-size:11.5px;color:var(--muted);font-weight:500}
+.field input,.field select,.field textarea{width:100%}
+label.inline{display:inline-flex;align-items:center;gap:6px;margin-right:12px;cursor:pointer;font-size:12.5px}
+.table-wrap{border:1px solid var(--border);border-radius:8px;overflow:hidden;background:var(--panel)}
+table.dense{border-collapse:collapse;width:100%;font-size:13px}
+table.dense th{background:#121218;color:var(--muted);font-weight:500;font-size:11.5px;text-transform:uppercase;letter-spacing:.03em;padding:6px 10px;border-bottom:1px solid var(--border);text-align:left;white-space:nowrap}
+table.dense td{padding:5px 10px;border-bottom:1px solid #1e1e27;vertical-align:middle;white-space:nowrap}
+table.dense tr:last-child td{border-bottom:none}
+table.dense tbody tr:hover td{background:#1a1a23}
+table.dense td.name-cell{width:auto;max-width:540px;overflow:hidden;text-overflow:ellipsis}
+table.dense td.num{font-family:var(--mono);font-size:12px;color:var(--muted);text-align:right;width:95px}
+table.dense td.date{font-family:var(--mono);font-size:12px;color:var(--muted);width:135px}
+table.dense td.act{text-align:right;width:1%;white-space:nowrap}
+.act-row{display:inline-flex;gap:5px;align-items:center;justify-content:flex-end}
+.ico{display:inline-block;width:16px;text-align:center;margin-right:6px;opacity:.85}
+.badge{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:999px;font-size:11px;font-weight:600;background:var(--panel-2);color:var(--muted);border:1px solid var(--border)}
+.badge.running{color:#93c5fd;background:rgba(59,130,246,.14);border-color:rgba(59,130,246,.35)}
+.badge.done,.badge.RUNNING{color:#86efac;background:var(--ok-bg);border-color:rgba(74,222,128,.3)}
+.badge.failed,.badge.err,.badge.FATAL,.badge.EXITED{color:#fca5a5;background:var(--err-bg);border-color:rgba(248,113,113,.3)}
+.pbar{height:7px;background:#0b0b10;border:1px solid var(--border);border-radius:999px;overflow:hidden;min-width:120px}
+.pbar > i{display:block;height:100%;background:linear-gradient(90deg,#3b82f6,#60a5fa);width:0%;transition:width .25s ease}
+pre.logbox{background:#09090d;border:1px solid var(--border);border-radius:8px;padding:10px 12px;overflow:auto;max-height:55vh;white-space:pre-wrap;word-break:break-word;margin:8px 0 0;color:#d4d4dc;line-height:1.4}
+.term-card{background:#09090d;border:1px solid var(--border);border-radius:10px;overflow:hidden}
+.term-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:7px 12px;background:#121218;border-bottom:1px solid var(--border)}
+.term-tabs{display:flex;flex-wrap:wrap;gap:4px}
+.term-tab{padding:3px 9px;border-radius:5px;font:500 12px/1.3 var(--mono);color:var(--muted);background:transparent;border:1px solid transparent;cursor:pointer}
+.term-tab:hover{color:var(--text);background:var(--panel-2)}
+.term-tab.active{color:#fff;background:var(--accent-bg);border-color:rgba(91,157,255,.35)}
+.term-out{margin:0;padding:10px 12px;height:360px;overflow:auto;font:12px/1.45 var(--mono);color:#d4d4d8;white-space:pre-wrap;word-break:break-word;background:#07070a}
+.modal-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.68);backdrop-filter:blur(2px);display:none;align-items:center;justify-content:center;z-index:100;padding:16px}
+.modal-backdrop.open{display:flex}
+.modal-box{background:var(--panel);border:1px solid var(--border-hi);border-radius:12px;width:min(760px,100%);max-height:88vh;display:flex;flex-direction:column;box-shadow:0 24px 64px rgba(0,0,0,.65)}
+.modal-hdr{display:flex;align-items:center;justify-content:space-between;padding:12px 16px;border-bottom:1px solid var(--border)}
+.modal-hdr h3{margin:0;font-size:14.5px;color:#fff}
+.modal-body{padding:14px 16px;overflow:auto}
+.provider-tabs{display:flex;flex-wrap:wrap;gap:5px;margin:10px 0 12px;border-bottom:1px solid var(--border);padding-bottom:8px}
+.provider-pane{display:none}
+.provider-pane.active{display:block}
+.upload-drop{border:1.5px dashed var(--border-hi);border-radius:8px;padding:12px 14px;background:#111117;transition:border-color .15s,background .15s}
+.upload-drop.drag{border-color:var(--accent);background:var(--accent-bg)}
+"""
+
+LOGIN_CSS = """
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,system-ui,sans-serif;color:#e6e6ed;background:radial-gradient(circle at 50% 0%,#1b2438 0%,#0d0d11 58%);-webkit-font-smoothing:antialiased}
+body{display:grid;place-items:center;padding:20px}
+.login-card{width:min(390px,100%);background:#15151c;border:1px solid #2b2b38;border-radius:14px;padding:28px 26px 24px;box-shadow:0 24px 60px rgba(0,0,0,.55)}
+.brand-row{display:flex;align-items:center;gap:10px;margin-bottom:6px}
+.brand-dot{width:10px;height:10px;border-radius:50%;background:#5b9dff;box-shadow:0 0 12px #5b9dff}
+h1{margin:0;font-size:18px;font-weight:650;color:#fff;letter-spacing:-.01em}
+.sub{margin:0 0 18px;color:#8d8d9e;font-size:12.5px}
+.meta-pill{display:inline-block;margin-bottom:14px;padding:3px 9px;border-radius:999px;font-size:11.5px;color:#9eb8e8;background:rgba(91,157,255,.12);border:1px solid rgba(91,157,255,.25)}
+.err-box{background:rgba(248,113,113,.12);border:1px solid rgba(248,113,113,.35);color:#fecaca;padding:8px 11px;border-radius:8px;font-size:12.5px;margin-bottom:14px}
+label{display:block;font-size:12px;font-weight:500;color:#a0a0b2;margin-bottom:6px}
+.pw-wrap{position:relative;display:flex;align-items:center;margin-bottom:14px}
+.pw-wrap input{width:100%;background:#0c0c11;color:#fff;border:1px solid #2e2e3d;border-radius:8px;padding:10px 62px 10px 12px;font:14px inherit;outline:none;transition:border-color .15s}
+.pw-wrap input:focus{border-color:#5b9dff;box-shadow:0 0 0 3px rgba(91,157,255,.18)}
+.pw-toggle{position:absolute;right:6px;background:transparent;border:none;color:#8d8d9e;font-size:11.5px;padding:4px 8px;cursor:pointer;border-radius:5px}
+.pw-toggle:hover{color:#fff;background:#1f1f29}
+button.submit{width:100%;background:#2563eb;border:1px solid #3b82f6;color:#fff;font:600 13.5px/1.2 inherit;padding:10px 14px;border-radius:8px;cursor:pointer;transition:background .15s}
+button.submit:hover{background:#1d4ed8}
+.foot{margin:14px 0 0;text-align:center;color:#737384;font-size:11.5px}
+"""
+
+COMMON_JS = """
+(function(){
+  if (window.self !== window.top) {
+    document.documentElement.classList.add('in-iframe');
+  }
+  function notifyShellPath() {
+    if (window.self !== window.top) {
+      try {
+        window.parent.postMessage({
+          type: 'hub-route',
+          path: location.pathname + location.search
+        }, location.origin);
+      } catch (e) {}
+    }
+  }
+  notifyShellPath();
+  window.openInAitk = function(aitkPath, ev) {
+    if (window.self !== window.top) {
+      if (ev) ev.preventDefault();
+      window.parent.postMessage({ type: 'open-aitk', path: aitkPath }, location.origin);
+      return false;
+    }
+    return true;
+  };
+  window.notifyJobStarted = function(job) {
+    if (window.self !== window.top) {
+      try { window.parent.postMessage({ type: 'hub-job-started', job: job }, location.origin); } catch (e) {}
+    }
+  };
+  window.quickSync = async function(btn, payload) {
+    const orig = btn ? btn.textContent : '';
+    if (btn) { btn.disabled = true; btn.textContent = 'Starting…'; }
+    try {
+      const body = new URLSearchParams(payload);
+      const r = await fetch((window.HUB_BASE || '') + '/sync/quick', {
+        method: 'POST',
+        headers: { 'Accept': 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+        credentials: 'same-origin'
+      });
+      const data = await r.json();
+      if (!r.ok || data.error) {
+        alert(data.error || ('Quick sync failed (' + r.status + ')'));
+      } else {
+        window.notifyJobStarted(data.job);
+        if (btn) { btn.textContent = 'Started ✓'; setTimeout(() => { btn.textContent = orig; btn.disabled = false; }, 1400); }
+        if (typeof window.refreshJobsNow === 'function') window.refreshJobsNow();
+        return data;
+      }
+    } catch (err) {
+      alert('Quick sync error: ' + err);
+    }
+    if (btn) { btn.textContent = orig; btn.disabled = false; }
+    return null;
+  };
+})();
 """
 
 
@@ -172,11 +336,7 @@ def csrf_for(session: str) -> str:
 
 
 def list_remotes() -> list[str]:
-    try:
-        out = subprocess.run(["rclone", "listremotes"], capture_output=True, text=True, timeout=20)
-    except (OSError, subprocess.TimeoutExpired):
-        return []
-    return [line.strip().rstrip(":") for line in out.stdout.splitlines() if line.strip()]
+    return [r["name"] for r in remotes.remote_details()]
 
 
 class StreamWriter:
@@ -193,8 +353,61 @@ class StreamWriter:
         self.wfile.flush()
 
 
-def start_job(kind: str, summary: str, work) -> str:
-    """Run a command list or a callable(log, cancelled) in the background with a log file."""
+def _read_log_tail(log_path: Path, max_bytes: int = 8192) -> str:
+    try:
+        with open(log_path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - max_bytes))
+            return f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def parse_job_progress(job: dict) -> tuple[int | None, str]:
+    status = job["status"]
+    if status == "done":
+        return 100, "Completed"
+    tail = _read_log_tail(job["log"], 6144)
+    lines = [l.strip() for l in tail.splitlines() if l.strip() and not l.strip().startswith("$ ")]
+    if not lines:
+        return (0 if status == "running" else None), ("Starting…" if status == "running" else status)
+    last = lines[-1]
+    for line in reversed(lines):
+        m = RCLONE_PCT_RE.search(line)
+        if m:
+            pct = min(100, max(0, int(m.group(1))))
+            cleaned = re.sub(r"^\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}\s+NOTICE:\s*", "", line).strip()
+            return pct, cleaned[:140]
+        em = EXTRACT_PCT_RE.search(line)
+        if em:
+            done_n, total_n = int(em.group(1)), max(1, int(em.group(2)))
+            pct = min(99, int(round(done_n * 100 / total_n)))
+            return pct, line[:140]
+    return None, last[:140]
+
+
+def serialize_job(job: dict, include_tail: bool = False) -> dict:
+    pct, progress_text = parse_job_progress(job)
+    payload = {
+        "id": job["id"],
+        "kind": job["kind"],
+        "summary": job["summary"],
+        "status": job["status"],
+        "started": job["started"],
+        "ended": job["ended"],
+        "started_str": datetime.fromtimestamp(job["started"]).strftime("%H:%M:%S"),
+        "percent": pct,
+        "progress_text": progress_text,
+        "result_dataset": job.get("result_dataset", ""),
+    }
+    if include_tail:
+        payload["tail"] = _read_log_tail(job["log"], 32768)
+    return payload
+
+
+def start_job(kind: str, summary: str, work, meta: dict | None = None) -> str:
+    """Run a command list or a callable(ctx) in the background with a log file."""
     job_id = secrets.token_hex(4)
     JOB_LOG_DIR.mkdir(parents=True, exist_ok=True)
     job = {
@@ -208,6 +421,8 @@ def start_job(kind: str, summary: str, work) -> str:
         "proc": None,
         "cancel": threading.Event(),
     }
+    if meta:
+        job.update(meta)
     with JOBS_LOCK:
         JOBS[job_id] = job
     target = run_command_job if isinstance(work, list) else run_function_job
@@ -277,25 +492,78 @@ def run_function_job(job: dict, fn):
 
 
 def check_remote(remote: str) -> str | None:
-    """None when the remote answers a listing, else the error text."""
+    """None when the remote answers a fast reachability check, else a concise error string."""
+    kind = dict(remotes.remotes()).get(remote, "")
+    rbin = remotes.rclone_bin()
+    if kind in ("drive", "dropbox", "box", "onedrive"):
+        cmd = [rbin, "about", "--contimeout", "10s", "--timeout", "15s", "--low-level-retries", "2", "--retries", "1", f"{remote}:"]
+    else:
+        cmd = [rbin, "lsf", "--max-depth", "1", "--dirs-only", "--contimeout", "10s", "--timeout", "15s", "--low-level-retries", "2", "--retries", "1", f"{remote}:"]
     try:
-        out = subprocess.run(
-            ["rclone", "lsf", "--max-depth", "1", "--dirs-only", f"{remote}:"],
-            capture_output=True, text=True, timeout=60,
-        )
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return str(exc)
     if out.returncode != 0:
-        lines = [l for l in out.stderr.strip().splitlines() if l.strip()]
+        err = out.stderr.strip()
+        if "RATE_LIMIT_EXCEEDED" in err or "rateLimitExceeded" in err:
+            return "Google Drive rate-limited rclone's shared client_id (wait a few seconds or configure your own Google OAuth Client ID)"
+        lines = [l for l in err.splitlines() if l.strip()]
         return lines[-1] if lines else f"rclone exited with {out.returncode}"
     return None
 
 
-def parse_multipart(rfile, length: int, boundary: bytes, file_dest: Path) -> tuple[dict[str, str], str | None]:
-    """Stream a multipart body; text fields go to a dict, the single file part to file_dest.
+def supervisor_statuses() -> list[dict[str, str]]:
+    try:
+        out = subprocess.run(
+            ["supervisorctl", "-c", SUPERVISOR_CONF, "status"],
+            capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    items = []
+    for line in out.stdout.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) >= 2:
+            items.append({
+                "name": parts[0],
+                "state": parts[1],
+                "detail": parts[2] if len(parts) > 2 else "",
+            })
+    return items
 
-    Returns (fields, uploaded filename or None).
-    """
+
+def read_service_logs(service: str, max_bytes: int = 32768) -> str:
+    max_bytes = max(2048, min(max_bytes, 256 * 1024))
+    if service == "all":
+        chunks = []
+        per_svc = max(4096, max_bytes // len(SUPERVISOR_SERVICES))
+        for svc in SUPERVISOR_SERVICES:
+            text = _single_service_log(svc, per_svc).strip()
+            if text:
+                tail_lines = text.splitlines()[-40:]
+                chunks.append(f"=== {svc} ===\n" + "\n".join(tail_lines))
+        return "\n\n".join(chunks) if chunks else "(no logs yet)"
+    if service not in SUPERVISOR_SERVICES:
+        return f"unknown service: {service}"
+    return _single_service_log(service, max_bytes) or f"(no log output yet for {service})"
+
+
+def _single_service_log(service: str, max_bytes: int) -> str:
+    try:
+        out = subprocess.run(
+            ["supervisorctl", "-c", SUPERVISOR_CONF, "tail", f"-{max_bytes}", service],
+            capture_output=True, text=True, timeout=5,
+        )
+        if out.returncode == 0 and "ERROR (unknown error reading log)" not in out.stdout:
+            return ANSI_RE.sub("", out.stdout)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    log_file = SUPERVISOR_LOG_DIR / f"{service}.log"
+    return ANSI_RE.sub("", _read_log_tail(log_file, max_bytes))
+
+
+def parse_multipart(rfile, length: int, boundary: bytes, file_dest: Path) -> tuple[dict[str, str], str | None]:
+    """Stream a multipart body; text fields go to a dict, the single file part to file_dest."""
     delimiter = b"\r\n--" + boundary
     remaining = length
     buf = b"\r\n"
@@ -347,7 +615,6 @@ def parse_multipart(rfile, length: int, boundary: bytes, file_dest: Path) -> tup
                 if idx >= 0:
                     data, buf = buf[:idx], buf[idx + len(delimiter):]
                 else:
-                    # hold back enough bytes that a delimiter split across reads is still found
                     cut = max(0, len(buf) - len(delimiter))
                     data, buf = buf[:cut], buf[cut:]
                 if out is not None:
@@ -368,14 +635,382 @@ def parse_multipart(rfile, length: int, boundary: bytes, file_dest: Path) -> tup
     return fields, filename
 
 
+def file_icon(is_dir: bool, name: str) -> str:
+    if is_dir:
+        return "📁"
+    low = name.lower()
+    if low.endswith((".jpg", ".jpeg", ".png", ".webp", ".gif")):
+        return "🖼️"
+    if low.endswith((".mp4", ".webm", ".mov", ".mkv", ".avi")):
+        return "🎞️"
+    if low.endswith((".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".onnx")):
+        return "🧠"
+    if low.endswith(".zip"):
+        return "📦"
+    if low.endswith((".yaml", ".yml", ".json", ".toml", ".db")):
+        return "⚙️"
+    if low.endswith((".txt", ".caption", ".md", ".log")):
+        return "📄"
+    return "•"
+
+
+def render_remotes_modal(csrf: str) -> str:
+    s3_meta = json.dumps(remotes.S3_PROVIDERS)
+    oauth_meta = json.dumps({k: v["default_name"] for k, v in remotes.OAUTH_PROVIDERS.items()})
+    provider_opts = "".join(
+        f'<option value="{k}">{esc(v["label"])}</option>' for k, v in remotes.OAUTH_PROVIDERS.items()
+    )
+    s3_opts = "".join(
+        f'<option value="{k}">{esc(v["label"])}</option>' for k, v in remotes.S3_PROVIDERS.items()
+    )
+    return f"""
+<div class="modal-backdrop" id="remotes-modal" aria-hidden="true">
+  <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="remotes-modal-title">
+    <div class="modal-hdr">
+      <h3 id="remotes-modal-title">Cloud Remotes &amp; Default Sync Directories</h3>
+      <button type="button" class="sm" onclick="closeRemotesModal()">✕ Close</button>
+    </div>
+    <div class="modal-body">
+      <div id="rm-msg"></div>
+      <div class="card" style="margin-bottom:12px;background:#111117">
+        <div class="card-head" style="margin-bottom:6px">
+          <span class="card-title">Configured Remotes</span>
+          <span class="muted" style="font-size:11.5px">Saved on <code>/workspace/.config/rclone/rclone.conf</code></span>
+        </div>
+        <div id="rm-list"></div>
+      </div>
+
+      <div class="card" style="margin-bottom:0;background:#111117">
+        <div class="card-title" style="margin-bottom:4px">Add / Update Remote</div>
+        <div class="provider-tabs" id="rm-tabs">
+          <button type="button" class="pill active" data-pane="oauth">OAuth (Drive / Dropbox / Box)</button>
+          <button type="button" class="pill" data-pane="s3">S3 / R2 / Wasabi</button>
+          <button type="button" class="pill" data-pane="b2">Backblaze B2</button>
+          <button type="button" class="pill" data-pane="sftp">SFTP / NAS</button>
+          <button type="button" class="pill" data-pane="token">Token Paste</button>
+          <button type="button" class="pill" data-pane="raw">Raw rclone.conf</button>
+        </div>
+
+        <div class="provider-pane active" data-pane="oauth" id="rm-oauth-pane">
+          <div id="rm-oauth-step1">
+            <form onsubmit="return submitRemoteForm(event, 'oauth-start')">
+              <input type="hidden" name="csrf" value="{csrf}">
+              <div class="form-grid">
+                <div class="field"><span class="lbl">Service</span><select name="provider" id="rm-oauth-provider">{provider_opts}</select></div>
+                <div class="field"><span class="lbl">Remote name</span><input name="name" id="rm-oauth-name" value="gdrive" required></div>
+                <div class="field"><span class="lbl">Default sync dir</span><input name="default_dir" value="ai-toolkit" placeholder="ai-toolkit"></div>
+              </div>
+              <details style="margin:10px 0">
+                <summary class="muted" style="cursor:pointer;font-size:12px">Custom OAuth Client ID / Secret (optional, avoids shared quota limits)</summary>
+                <div class="form-grid" style="margin-top:8px">
+                  <div class="field"><span class="lbl">Client ID</span><input name="client_id" placeholder="optional"></div>
+                  <div class="field"><span class="lbl">Client secret</span><input type="password" name="client_secret" placeholder="optional"></div>
+                </div>
+                <p class="muted" style="margin:6px 0 0;font-size:11.5px">Redirect URI: <code>http://127.0.0.1:53682/</code></p>
+              </details>
+              <div style="margin-top:10px"><button class="primary">Start OAuth Sign-In</button></div>
+            </form>
+          </div>
+          <div id="rm-oauth-step2" style="display:none"></div>
+        </div>
+
+        <div class="provider-pane" data-pane="s3">
+          <form onsubmit="return submitRemoteForm(event, 's3')">
+            <input type="hidden" name="csrf" value="{csrf}">
+            <div class="form-grid">
+              <div class="field"><span class="lbl">Provider</span><select name="provider" id="rm-s3-provider">{s3_opts}</select></div>
+              <div class="field"><span class="lbl">Remote name</span><input name="name" id="rm-s3-name" value="r2" required></div>
+              <div class="field"><span class="lbl">Default sync dir</span><input name="default_dir" value="ai-toolkit" placeholder="my-bucket/ai-toolkit"></div>
+              <div class="field"><span class="lbl">Region</span><input name="region" id="rm-s3-region" value="auto"></div>
+              <div class="field"><span class="lbl">Access Key ID</span><input name="access_key_id" required></div>
+              <div class="field"><span class="lbl">Secret Access Key</span><input type="password" name="secret_access_key" required></div>
+            </div>
+            <div class="field" style="margin-top:8px">
+              <span class="lbl">Endpoint URL (blank for AWS S3)</span>
+              <input name="endpoint" id="rm-s3-endpoint" placeholder="https://&lt;account&gt;.r2.cloudflarestorage.com">
+            </div>
+            <div style="margin-top:10px"><button class="primary">Save S3 Remote</button></div>
+          </form>
+        </div>
+
+        <div class="provider-pane" data-pane="b2">
+          <form onsubmit="return submitRemoteForm(event, 'b2')">
+            <input type="hidden" name="csrf" value="{csrf}">
+            <div class="form-grid">
+              <div class="field"><span class="lbl">Remote name</span><input name="name" value="b2" required></div>
+              <div class="field"><span class="lbl">Default sync dir</span><input name="default_dir" value="ai-toolkit" placeholder="bucket-name/ai-toolkit"></div>
+              <div class="field"><span class="lbl">Key ID</span><input name="account" required></div>
+              <div class="field"><span class="lbl">Application Key</span><input type="password" name="key" required></div>
+            </div>
+            <div style="margin-top:10px"><button class="primary">Save B2 Remote</button></div>
+          </form>
+        </div>
+
+        <div class="provider-pane" data-pane="sftp">
+          <form onsubmit="return submitRemoteForm(event, 'sftp')">
+            <input type="hidden" name="csrf" value="{csrf}">
+            <div class="form-grid">
+              <div class="field"><span class="lbl">Remote name</span><input name="name" value="nas" required></div>
+              <div class="field"><span class="lbl">Host</span><input name="host" placeholder="storage.example.com" required></div>
+              <div class="field"><span class="lbl">Port</span><input name="port" value="22"></div>
+              <div class="field"><span class="lbl">User</span><input name="user" value="root" required></div>
+              <div class="field"><span class="lbl">Password (or use PEM key below)</span><input type="password" name="password"></div>
+              <div class="field"><span class="lbl">Default sync dir</span><input name="default_dir" value="ai-toolkit"></div>
+            </div>
+            <div class="field" style="margin-top:8px">
+              <span class="lbl">SSH Private Key (PEM, optional instead of password)</span>
+              <textarea name="key_pem" rows="3" class="mono" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
+            </div>
+            <div style="margin-top:10px"><button class="primary">Save SFTP Remote</button></div>
+          </form>
+        </div>
+
+        <div class="provider-pane" data-pane="token">
+          <form onsubmit="return submitRemoteForm(event, 'token')">
+            <input type="hidden" name="csrf" value="{csrf}">
+            <div class="form-grid">
+              <div class="field"><span class="lbl">Backend type</span>
+                <select name="type" id="rm-tok-type">
+                  <option value="drive">drive (Google Drive)</option>
+                  <option value="dropbox">dropbox</option>
+                  <option value="onedrive">onedrive</option>
+                  <option value="box">box</option>
+                  <option value="pcloud">pcloud</option>
+                  <option value="mega">mega</option>
+                </select>
+              </div>
+              <div class="field"><span class="lbl">Remote name</span><input name="name" id="rm-tok-name" value="gdrive" required></div>
+              <div class="field"><span class="lbl">Default sync dir</span><input name="default_dir" value="ai-toolkit"></div>
+            </div>
+            <div class="field" style="margin-top:8px">
+              <span class="lbl">Token JSON (from local <code>rclone authorize</code>)</span>
+              <textarea name="token" rows="3" class="mono" required placeholder='{{"access_token":"...","token_type":"Bearer",...}}'></textarea>
+            </div>
+            <div style="margin-top:10px"><button class="primary">Save Token Remote</button></div>
+          </form>
+        </div>
+
+        <div class="provider-pane" data-pane="raw">
+          <form onsubmit="return submitRemoteForm(event, 'raw')">
+            <input type="hidden" name="csrf" value="{csrf}">
+            <div class="field">
+              <span class="lbl">Full <code>rclone.conf</code></span>
+              <textarea name="config" id="rm-raw-text" rows="11" class="mono"></textarea>
+            </div>
+            <div style="margin-top:10px"><button class="danger">Overwrite rclone.conf</button></div>
+          </form>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+(function(){{
+  const CSRF = {json.dumps(csrf)};
+  const S3_META = {s3_meta};
+  const OAUTH_DEFAULTS = {oauth_meta};
+  const modal = document.getElementById('remotes-modal');
+  let oauthNameTouched = false, s3NameTouched = false, tokNameTouched = false;
+
+  document.querySelectorAll('#rm-tabs [data-pane]').forEach(btn => {{
+    btn.addEventListener('click', () => {{
+      document.querySelectorAll('#rm-tabs [data-pane]').forEach(b => b.classList.toggle('active', b === btn));
+      document.querySelectorAll('#remotes-modal .provider-pane').forEach(p => p.classList.toggle('active', p.dataset.pane === btn.dataset.pane));
+    }});
+  }});
+
+  const oauthProv = document.getElementById('rm-oauth-provider');
+  const oauthName = document.getElementById('rm-oauth-name');
+  oauthName.addEventListener('input', () => {{ oauthNameTouched = true; }});
+  oauthProv.addEventListener('change', () => {{
+    if (!oauthNameTouched || Object.values(OAUTH_DEFAULTS).includes(oauthName.value)) {{
+      oauthName.value = OAUTH_DEFAULTS[oauthProv.value] || oauthProv.value;
+    }}
+  }});
+
+  const s3Prov = document.getElementById('rm-s3-provider');
+  const s3Name = document.getElementById('rm-s3-name');
+  const s3Region = document.getElementById('rm-s3-region');
+  const s3End = document.getElementById('rm-s3-endpoint');
+  s3Name.addEventListener('input', () => {{ s3NameTouched = true; }});
+  s3Prov.addEventListener('change', () => {{
+    const m = S3_META[s3Prov.value] || {{}};
+    if (!s3NameTouched || ['r2','s3','wasabi'].includes(s3Name.value)) s3Name.value = m.default_name || 's3';
+    s3Region.value = m.region || 'auto';
+    s3End.placeholder = m.endpoint_hint || '';
+  }});
+
+  const tokType = document.getElementById('rm-tok-type');
+  const tokName = document.getElementById('rm-tok-name');
+  tokName.addEventListener('input', () => {{ tokNameTouched = true; }});
+  tokType.addEventListener('change', () => {{
+    if (!tokNameTouched || ['gdrive','drive','dropbox','onedrive','box','pcloud','mega'].includes(tokName.value)) {{
+      tokName.value = tokType.value === 'drive' ? 'gdrive' : tokType.value;
+    }}
+  }});
+
+  function setMsg(text, ok) {{
+    const el = document.getElementById('rm-msg');
+    if (!text) {{ el.innerHTML = ''; return; }}
+    el.innerHTML = '<div class="banner ' + (ok ? 'ok-b' : 'err-b') + '">' +
+      '<span></span><button type="button" class="sm" onclick="this.parentElement.remove()">✕</button></div>';
+    el.querySelector('span').textContent = text;
+  }}
+
+  function renderModalState(data) {{
+    const listEl = document.getElementById('rm-list');
+    const remotes = data.remotes || [];
+    window.CURRENT_REMOTES = remotes;
+    if (typeof window.onRemotesUpdated === 'function') window.onRemotesUpdated(remotes);
+    if (window.self !== window.top) {{
+      try {{ window.parent.postMessage({{ type: 'remotes-updated', remotes: remotes }}, location.origin); }} catch (e) {{}}
+    }}
+    if (!remotes.length) {{
+      listEl.innerHTML = '<p class="muted" style="margin:4px 0">No remotes configured yet — add Google Drive, Dropbox, R2/S3, B2, or SFTP below.</p>';
+    }} else {{
+      let html = '<div class="table-wrap"><table class="dense"><thead><tr><th>Name</th><th>Backend</th><th>Default Sync Dir</th><th class="act">Actions</th></tr></thead><tbody>';
+      remotes.forEach(r => {{
+        html += '<tr>' +
+          '<td><strong>' + escapeHtml(r.name) + '</strong></td>' +
+          '<td class="muted">' + escapeHtml(r.type) + '</td>' +
+          '<td><div style="display:flex;gap:5px;align-items:center">' +
+            '<input class="mono" style="padding:3px 7px;width:190px;font-size:12px" id="dd-' + escapeHtml(r.name) + '" value="' + escapeHtml(r.default_dir || '') + '" placeholder="ai-toolkit">' +
+            '<button type="button" class="sm" onclick="saveDefaultDir(' + JSON.stringify(r.name) + ', this)">Save dir</button>' +
+          '</div></td>' +
+          '<td class="act"><div class="act-row">' +
+            '<button type="button" class="sm" onclick="remoteAct(\\'test\\',' + JSON.stringify(r.name) + ',this)">Test</button>' +
+            '<button type="button" class="sm danger" onclick="if(confirm(\\'Delete remote ' + escapeHtml(r.name) + '?\\')) remoteAct(\\'delete\\',' + JSON.stringify(r.name) + ',this)">Delete</button>' +
+          '</div></td></tr>';
+      }});
+      html += '</tbody></table></div>';
+      listEl.innerHTML = html;
+    }}
+    const rawEl = document.getElementById('rm-raw-text');
+    if (rawEl && typeof data.raw === 'string') rawEl.value = data.raw;
+
+    const s1 = document.getElementById('rm-oauth-step1');
+    const s2 = document.getElementById('rm-oauth-step2');
+    if (data.oauth && data.oauth.active) {{
+      s1.style.display = 'none';
+      s2.style.display = 'block';
+      s2.innerHTML =
+        '<div class="banner" style="display:block">' +
+        '<p style="margin:0 0 8px"><strong>Connecting ' + escapeHtml(data.oauth.label) + ' as <code>' + escapeHtml(data.oauth.name) + '</code></strong> (default dir: <code>' + escapeHtml(data.oauth.default_dir || 'ai-toolkit') + '</code>)</p>' +
+        '<ol style="margin:0 0 10px;padding-left:20px;line-height:1.55">' +
+        '<li><a href="' + escapeHtml(data.oauth.sign_in_url) + '" target="_blank" rel="noopener noreferrer"><strong>Open ' + escapeHtml(data.oauth.label) + ' sign-in page ↗</strong></a> and authorize access.</li>' +
+        '<li>Your browser will redirect to <code>http://127.0.0.1:53682/?state=...&amp;code=...</code> (which refuses to connect locally). Copy that entire URL from the address bar and paste it below:</li>' +
+        '</ol>' +
+        '<form onsubmit="return submitRemoteForm(event, \\'oauth-finish\\')">' +
+        '<input type="hidden" name="csrf" value="' + escapeHtml(CSRF) + '">' +
+        '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+        '<input name="callback" style="flex:1 1 360px" required placeholder="http://127.0.0.1:53682/?state=...&code=...">' +
+        '<button class="primary">Complete Sign-In</button>' +
+        '<button type="button" class="danger" onclick="remoteAct(\\'oauth-cancel\\',\\'\\',this)">Cancel</button>' +
+        '</div></form></div>';
+    }} else {{
+      s1.style.display = 'block';
+      s2.style.display = 'none';
+      s2.innerHTML = '';
+    }}
+  }}
+
+  function escapeHtml(s) {{
+    return String(s ?? '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
+  }}
+
+  window.loadRemotesModal = async function() {{
+    const r = await fetch((window.HUB_BASE || '') + '/api/remotes', {{ credentials: 'same-origin' }});
+    if (r.ok) renderModalState(await r.json());
+  }};
+
+  window.openRemotesModal = function() {{
+    modal.classList.add('open');
+    modal.setAttribute('aria-hidden', 'false');
+    window.loadRemotesModal();
+  }};
+
+  window.closeRemotesModal = function() {{
+    modal.classList.remove('open');
+    modal.setAttribute('aria-hidden', 'true');
+  }};
+
+  modal.addEventListener('click', e => {{ if (e.target === modal) window.closeRemotesModal(); }});
+  document.addEventListener('keydown', e => {{ if (e.key === 'Escape' && modal.classList.contains('open')) window.closeRemotesModal(); }});
+
+  window.saveDefaultDir = async function(name, btn) {{
+    const input = document.getElementById('dd-' + name);
+    const body = new URLSearchParams({{ csrf: CSRF, name: name, default_dir: input ? input.value : '' }});
+    btn.disabled = true;
+    try {{
+      const r = await fetch((window.HUB_BASE || '') + '/remotes/set-default-dir', {{
+        method: 'POST',
+        headers: {{ 'Accept': 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' }},
+        body: body.toString(),
+        credentials: 'same-origin'
+      }});
+      const data = await r.json();
+      setMsg(data.message || data.error, r.ok && !data.error);
+      if (data.remotes) renderModalState(data);
+    }} finally {{ btn.disabled = false; }}
+  }};
+
+  window.remoteAct = async function(act, name, btn) {{
+    if (btn) btn.disabled = true;
+    try {{
+      const body = new URLSearchParams({{ csrf: CSRF, name: name }});
+      const r = await fetch((window.HUB_BASE || '') + '/remotes/' + act, {{
+        method: 'POST',
+        headers: {{ 'Accept': 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' }},
+        body: body.toString(),
+        credentials: 'same-origin'
+      }});
+      const data = await r.json();
+      setMsg(data.message || data.error, r.ok && !data.error);
+      if (data.remotes) renderModalState(data);
+    }} finally {{ if (btn) btn.disabled = false; }}
+  }};
+
+  window.submitRemoteForm = async function(ev, act) {{
+    ev.preventDefault();
+    const form = ev.target;
+    const btn = form.querySelector('button.primary, button.danger');
+    if (btn) btn.disabled = true;
+    try {{
+      const body = new URLSearchParams(new FormData(form));
+      const r = await fetch((window.HUB_BASE || '') + '/remotes/' + act, {{
+        method: 'POST',
+        headers: {{ 'Accept': 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' }},
+        body: body.toString(),
+        credentials: 'same-origin'
+      }});
+      const data = await r.json();
+      setMsg(data.message || data.error, r.ok && !data.error);
+      if (data.remotes) renderModalState(data);
+    }} catch (err) {{
+      setMsg('Request failed: ' + err, false);
+    }} finally {{
+      if (btn) btn.disabled = false;
+    }}
+    return false;
+  }};
+}})();
+</script>
+"""
+
+
 class Handler(BaseHTTPRequestHandler):
-    server_version = "workspace-hub"
+    server_version = "ai-toolkit-workspace"
     sys_version = ""
 
     def log_message(self, fmt, *args):
         sys.stdout.write(f"[hub] {self.address_string()} {fmt % args}\n")
 
     # ---------------------------------------------------------------- helpers
+
+    def wants_json(self) -> bool:
+        accept = self.headers.get("Accept", "")
+        xhr = self.headers.get("X-Requested-With", "")
+        return "application/json" in accept or xhr == "XMLHttpRequest"
 
     def session(self) -> str | None:
         try:
@@ -399,7 +1034,7 @@ class Handler(BaseHTTPRequestHandler):
         return proto == "https" or host.endswith(".proxy.runpod.net")
 
     def security_headers(self):
-        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cache-Control", "no-store")
@@ -418,7 +1053,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; media-src 'self'; connect-src 'self'; frame-ancestors 'self'; form-action 'self'",
+        )
         self.security_headers()
         for key, value in (extra_headers or {}).items():
             self.send_header(key, value)
@@ -433,22 +1072,31 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(key, value)
         self.end_headers()
 
-    def page(self, title: str, body: str, session: str | None, refresh: int | None = None) -> str:
+    def page(self, title: str, body: str, session: str | None, active_nav: str = "", refresh: int | None = None, embed: bool = False) -> str:
         nav = ""
         if session:
+            def nav_cls(key: str) -> str:
+                return ' class="active"' if active_nav == key else ""
+
             nav = (
-                '<a href="/~/">Dashboard</a><a href="/~/dashboard">AI Toolkit</a>'
-                '<a href="/browse/">Files</a><a href="/datasets">Datasets</a><a href="/sync">Cloud sync</a>'
-                '<a href="/remotes">Remotes</a><a href="/pod">Pod</a>'
+                '<nav>'
+                '<a href="/~/">Workspace Shell</a>'
+                f'<a href="/browse/"{nav_cls("files")}>Files</a>'
+                f'<a href="/datasets"{nav_cls("datasets")}>Datasets</a>'
+                f'<a href="/sync"{nav_cls("sync")}>Sync &amp; Status</a>'
+                '</nav>'
                 f'<form method="post" action="/logout"><input type="hidden" name="csrf" value="{csrf_for(session)}">'
-                '<button>Log out</button></form>'
+                '<button class="sm">Log out</button></form>'
             )
         meta = f'<meta http-equiv="refresh" content="{refresh}">' if refresh else ""
+        html_cls = ' class="in-iframe"' if embed else ""
+        hub_base_js = f"<script>window.HUB_BASE={json.dumps(BASE_PATH)};</script><script>{COMMON_JS}</script>"
         return (
-            '<!doctype html><html><head><meta charset="utf-8">'
+            f'<!doctype html><html{html_cls}><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
-            f"{meta}<title>{esc(title)} · Workspace Hub</title><style>{CSS}</style></head>"
-            f"<body><header><strong>Workspace Hub</strong>{nav}</header><main>{body}</main></body></html>"
+            f"{meta}<title>{esc(title)} · {BRAND}</title><style>{CSS}</style></head>"
+            f'<body><header class="standalone-hdr"><span class="brand">{BRAND}</span>{nav}</header>'
+            f'<main class="wrap">{body}</main>{hub_base_js}</body></html>'
         )
 
     def read_form(self) -> dict[str, str] | None:
@@ -480,48 +1128,73 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         path = unquote(url.path)
         query = parse_qs(url.query)
+        embed = query.get("embed", [""])[0] == "1"
         if path == "/login":
             return self.send_html(self.login_page("", safe_next(query.get("next", ["/"])[0])))
         if path == "/auth":
-            # nginx auth_request: 204 lets the request through, 401 sends it to the login page
             self.send_response(204 if self.session() else 401)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
         session = self.session()
         if not session:
+            if self.wants_json() or path.startswith("/api/"):
+                return self.send_json({"error": "unauthenticated"}, 401)
             return self.redirect("/login")
         if path == "/api/status":
             return self.status(session)
+        if path == "/api/remotes":
+            return self.api_remotes(session)
+        if path == "/api/logs":
+            svc = query.get("service", ["aitk"])[0]
+            try:
+                max_b = int(query.get("bytes", ["32768"])[0])
+            except ValueError:
+                max_b = 32768
+            return self.send_json({
+                "service": svc,
+                "services": supervisor_statuses(),
+                "logs": read_service_logs(svc, max_b),
+            })
+        if path == "/api/job":
+            jid = query.get("id", [""])[0]
+            job = JOBS.get(jid)
+            if not job:
+                return self.send_json({"error": "job not found"}, 404)
+            return self.send_json({"job": serialize_job(job, include_tail=True)})
         if path == "/logout":
             body = (
-                "<h3>Log out?</h3>"
+                '<div class="card"><h3>Sign out of AI-Toolkit Workspace?</h3>'
                 f'<form method="post" action="/logout"><input type="hidden" name="csrf" value="{csrf_for(session)}">'
-                "<button>Log out</button></form>"
+                '<button class="danger">Log out</button></form></div>'
             )
-            return self.send_html(self.page("Log out", body, session))
+            return self.send_html(self.page("Log out", body, session, embed=embed))
         if path == "/":
             return self.redirect("/browse/")
         if path.startswith("/browse/") or path == "/browse":
-            return self.browse(path[len("/browse/"):], session)
+            sub = path[len("/browse/"):] if path.startswith("/browse/") else ""
+            return self.browse(sub, session, embed=embed)
         if path.startswith("/dl/"):
             return self.download(path[len("/dl/"):], inline="inline" in query)
         if path.startswith("/zip/") or path == "/zip":
-            return self.zip_dir(path[len("/zip/"):])
+            sub = path[len("/zip/"):] if path.startswith("/zip/") else ""
+            return self.zip_dir(sub)
         if path == "/sync":
-            return self.sync_page(session, query.get("path", [""])[0], "")
+            open_remotes = query.get("remotes", [""])[0] == "1"
+            focus_job = query.get("job", [""])[0]
+            return self.sync_page(session, query.get("path", [""])[0], "", embed=embed, open_remotes=open_remotes, focus_job=focus_job)
         if path.startswith("/jobs/"):
-            return self.job_page(path[len("/jobs/"):], session)
+            return self.job_page(path[len("/jobs/"):], session, embed=embed)
         if path == "/remotes":
-            return self.remotes_page(session, "")
+            return self.redirect("/sync?remotes=1")
         if path == "/pod":
-            return self.pod_page(session, "")
+            return self.pod_page(session, "", embed=embed)
         if path == "/datasets":
-            return self.datasets_page(session, "")
+            return self.datasets_page(session, "", embed=embed)
         if path == "/datasets/plan":
-            return self.dataset_plan_page(session, {k: v[0] for k, v in query.items()})
+            return self.dataset_plan_page(session, {k: v[0] for k, v in query.items()}, embed=embed)
         if path == "/datasets/export":
-            return self.dataset_export_page(session, query)
+            return self.dataset_export_page(session, query, embed=embed)
         if path == "/datasets/export.zip":
             return self.dataset_export_download(query)
         self.send_error(404)
@@ -531,6 +1204,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/datasets/upload":
             session = self.session()
             if not session:
+                if self.wants_json():
+                    return self.send_json({"error": "session expired, please sign in again"}, 401)
                 return self.redirect("/login")
             return self.dataset_upload(session)
         form = self.read_form()
@@ -540,8 +1215,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.login(form)
         session = self.session()
         if not session:
+            if self.wants_json():
+                return self.send_json({"error": "unauthenticated"}, 401)
             return self.redirect("/login")
         if not hmac.compare_digest(form.get("csrf", ""), csrf_for(session)):
+            if self.wants_json():
+                return self.send_json({"error": "invalid CSRF token (reload page)"}, 403)
             return self.send_error(403, "bad csrf token")
         if path == "/logout":
             with SESSIONS_LOCK:
@@ -552,6 +1231,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.redirect("/login", {"Set-Cookie": cookie})
         if path == "/sync/run":
             return self.start_transfer(form, session)
+        if path == "/sync/quick":
+            return self.quick_sync(form, session)
         if path.startswith("/jobs/stop/"):
             return self.stop_job(path[len("/jobs/stop/"):])
         if path == "/datasets/import":
@@ -562,27 +1243,50 @@ class Handler(BaseHTTPRequestHandler):
             return self.remotes_post(path[len("/remotes/"):], form, session)
         if path.startswith("/pod/"):
             return self.pod_action(path[len("/pod/"):], session)
+        if path == "/service/restart":
+            return self.service_restart(form)
         self.send_error(404)
 
     # ---------------------------------------------------------------- auth
 
     def login_page(self, error: str, next_path: str = "/") -> str:
-        err = f'<p class="err">{esc(error)}</p>' if error else ""
-        body = (
-            f"<h2>Log in</h2>{err}"
+        pinfo = pod.info()
+        gpus = gpu_status()
+        meta_bits = []
+        if pinfo["pod_id"]:
+            meta_bits.append(f"pod {pinfo['pod_id']}")
+        if pinfo["datacenter"]:
+            meta_bits.append(pinfo["datacenter"])
+        if gpus:
+            meta_bits.append(gpus[0]["name"])
+        pill = f'<div class="meta-pill">{esc(" · ".join(meta_bits))}</div>' if meta_bits else ""
+        err = f'<div class="err-box">{esc(error)}</div>' if error else ""
+        return (
+            '<!doctype html><html><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,initial-scale=1">'
+            f"<title>Sign in · {BRAND}</title><style>{LOGIN_CSS}</style></head><body>"
+            '<div class="login-card">'
+            f'<div class="brand-row"><span class="brand-dot"></span><h1>{BRAND}</h1></div>'
+            '<p class="sub">Sign in to access AI Toolkit, datasets, workspace files, and cloud sync.</p>'
+            f"{pill}{err}"
             '<form method="post" action="/login">'
             f'<input type="hidden" name="next" value="{esc(next_path)}">'
-            '<label>Password <input type="password" name="password" autofocus required></label>'
-            "<button>Log in</button></form>"
-            '<p class="muted">One password for the dashboard, AI Toolkit and the Workspace Hub.</p>'
+            '<label for="pw">Access password</label>'
+            '<div class="pw-wrap">'
+            '<input id="pw" type="password" name="password" autocomplete="current-password" autofocus required placeholder="Enter workspace password">'
+            '<button type="button" class="pw-toggle" onclick="const i=document.getElementById(\'pw\');const s=i.type===\'password\';i.type=s?\'text\':\'password\';this.textContent=s?\'Hide\':\'Show\'">Show</button>'
+            '</div>'
+            '<button class="submit" type="submit">Sign in</button>'
+            '</form>'
+            '<p class="foot">Single shared session across AI Toolkit &amp; Workspace tools.</p>'
+            '</div></body></html>'
         )
-        return self.page("Log in", body, None)
 
     def login(self, form: dict[str, str]):
         next_path = safe_next(form.get("next", "/"))
         if not hmac.compare_digest(form.get("password", "").encode(), PASSWORD.encode()):
             time.sleep(1)
-            return self.send_html(self.login_page("Wrong password", next_path), 401)
+            return self.send_html(self.login_page("Incorrect password — check ACCESS_PASSWORD or container startup logs.", next_path), 401)
         token = secrets.token_urlsafe(32)
         now = time.time()
         with SESSIONS_LOCK:
@@ -597,80 +1301,169 @@ class Handler(BaseHTTPRequestHandler):
     def status(self, session: str):
         usage = shutil.disk_usage(ROOT)
         with JOBS_LOCK:
-            jobs = [
-                {"id": j["id"], "kind": j["kind"], "summary": j["summary"], "status": j["status"]}
-                for j in sorted(JOBS.values(), key=lambda j: j["started"], reverse=True)[:10]
-            ]
+            ordered = sorted(JOBS.values(), key=lambda j: j["started"], reverse=True)[:15]
+            jobs = [serialize_job(j) for j in ordered]
+        rem_details = remotes.remote_details()
         self.send_json({
+            "brand": BRAND,
+            "csrf": csrf_for(session),
             "workspace": {"path": str(ROOT), "free": usage.free, "total": usage.total},
             "gpus": gpu_status(),
             "jobs": jobs,
             "base": BASE_PATH,
             "pod": pod.info(),
-            "remotes": [name for name, _type in remotes.remotes()],
+            "remotes": [r["name"] for r in rem_details],
+            "remote_details": rem_details,
+            "services": supervisor_statuses(),
+        })
+
+    def api_remotes(self, session: str):
+        self.send_json({
+            "remotes": remotes.remote_details(),
+            "oauth": OAUTH.state_dict(),
+            "raw": remotes.read_raw(),
+            "csrf": csrf_for(session),
         })
 
     # ---------------------------------------------------------------- files
 
-    def browse(self, rel: str, session: str):
+    def browse(self, rel: str, session: str, embed: bool = False):
         target = resolve_rel(rel)
         if target is None or not target.exists():
             return self.send_error(404)
         if target.is_file():
             return self.redirect("/dl/" + url_path(rel_of(target)) + "?inline=1")
 
+        csrf = csrf_for(session)
         rel_dir = rel_of(target)
         crumbs = ['<a href="/browse/">workspace</a>']
         acc = ""
-        for part in rel_dir.split("/") if rel_dir else []:
+        parts = rel_dir.split("/") if rel_dir else []
+        for idx, part in enumerate(parts):
             acc = f"{acc}/{part}" if acc else part
-            crumbs.append(f'<a href="/browse/{url_path(acc)}/">{esc(part)}</a>')
+            crumbs.append('<span class="sep">/</span>')
+            if idx == len(parts) - 1:
+                crumbs.append(f'<span class="cur"><strong>{esc(part)}</strong></span>')
+            else:
+                crumbs.append(f'<a href="/browse/{url_path(acc)}/">{esc(part)}</a>')
+
+        quick_dirs = [
+            ("Output", "ai-toolkit/output"),
+            ("Datasets", "ai-toolkit/datasets"),
+            ("Models", "ai-toolkit/models"),
+            ("Configs", "ai-toolkit/config"),
+            ("Exports", "exports"),
+        ]
+        jumps = []
+        for label, qpath in quick_dirs:
+            qtarget = resolve_rel(qpath)
+            if qtarget is not None and qtarget.is_dir():
+                active = " active" if (rel_dir == qpath or rel_dir.startswith(qpath + "/")) else ""
+                jumps.append(f'<a class="pill{active}" href="/browse/{url_path(qpath)}/">{esc(label)}</a>')
+
+        rem_details = remotes.remote_details()
+        primary_remote = rem_details[0]["name"] if rem_details else ""
 
         rows = []
         if rel_dir:
             parent = rel_of(target.parent)
-            rows.append(f'<tr><td class="name"><a href="/browse/{url_path(parent)}">..</a></td><td></td><td></td><td></td></tr>')
+            parent_href = f"/browse/{url_path(parent)}/" if parent else "/browse/"
+            rows.append(
+                f'<tr><td class="name-cell"><span class="ico">↩</span><a href="{parent_href}">..</a></td>'
+                '<td class="num">—</td><td class="date"></td><td class="act"></td></tr>'
+            )
         try:
             entries = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
         except PermissionError:
             entries = []
         for entry in entries:
+            if entry.name in (".uploads", ".exports"):
+                continue
             try:
                 stat = entry.stat()
             except OSError:
                 continue
-            entry_rel = rel_dir + "/" + entry.name if rel_dir else entry.name
+            entry_rel = f"{rel_dir}/{entry.name}" if rel_dir else entry.name
             href = url_path(entry_rel)
             mtime = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M")
+            icon = file_icon(entry.is_dir(), entry.name)
             if entry.is_dir():
+                aitk_btn = ""
+                if rel_dir == "ai-toolkit/datasets":
+                    ds_url = f"/datasets/{quote(entry.name)}"
+                    aitk_btn = (
+                        f'<a class="btn sm primary" href="/~{ds_url}" target="_top" '
+                        f'onclick="return openInAitk({esc(json.dumps(ds_url))}, event)">AI Toolkit ↗</a>'
+                    )
+                qsync_btn = ""
+                if primary_remote:
+                    qsync_btn = (
+                        f'<button type="button" class="sm" onclick=\'quickSync(this, '
+                        f'{esc(json.dumps({"csrf": csrf, "direction": "push", "local": entry_rel, "remote": primary_remote}))})\'>'
+                        f'Push &rarr; {esc(primary_remote)}</button>'
+                    )
                 rows.append(
-                    f'<tr><td class="name"><a href="/browse/{href}/">{esc(entry.name)}/</a></td><td class="muted">dir</td>'
-                    f'<td class="muted">{mtime}</td><td class="actions"><a href="/zip/{href}">zip</a>'
-                    f'<a href="/sync?path={quote(entry_rel)}">sync</a></td></tr>'
+                    f'<tr><td class="name-cell"><span class="ico">{icon}</span><a href="/browse/{href}/"><strong>{esc(entry.name)}/</strong></a></td>'
+                    f'<td class="num">folder</td><td class="date">{mtime}</td>'
+                    f'<td class="act"><div class="act-row">{aitk_btn}{qsync_btn}'
+                    f'<a class="btn sm" href="/zip/{href}">zip</a>'
+                    f'<a class="btn sm" href="/sync?path={quote(entry_rel)}">sync…</a></div></td></tr>'
                 )
             else:
-                import_link = (
-                    f'<a href="/datasets/plan?path={quote(entry_rel)}">import dataset</a>'
-                    if entry.name.lower().endswith(".zip")
-                    else ""
-                )
+                extra_btn = ""
+                low_name = entry.name.lower()
+                if low_name.endswith(".zip"):
+                    extra_btn = f'<a class="btn sm primary" href="/datasets/plan?path={quote(entry_rel)}">import dataset</a>'
+                elif low_name.endswith((".jpg", ".jpeg", ".png", ".webp")):
+                    extra_btn = f'<button type="button" class="sm" onclick="previewImg({esc(json.dumps(with_base("/dl/" + href + "?inline=1")))}, {esc(json.dumps(entry.name))})">preview</button>'
                 rows.append(
-                    f'<tr><td class="name"><a href="/dl/{href}?inline=1">{esc(entry.name)}</a></td>'
-                    f"<td>{human_size(stat.st_size)}</td><td class=\"muted\">{mtime}</td>"
-                    f'<td class="actions"><a href="/dl/{href}">download</a>{import_link}</td></tr>'
+                    f'<tr><td class="name-cell"><span class="ico">{icon}</span><a href="/dl/{href}?inline=1">{esc(entry.name)}</a></td>'
+                    f'<td class="num">{human_size(stat.st_size)}</td><td class="date">{mtime}</td>'
+                    f'<td class="act"><div class="act-row">{extra_btn}<a class="btn sm" href="/dl/{href}">dl</a></div></td></tr>'
                 )
 
+        if not rows:
+            rows.append('<tr><td colspan="4" class="muted" style="padding:16px;text-align:center">Folder is empty.</td></tr>')
+
         usage = shutil.disk_usage(target)
-        body = (
-            f'<p class="crumbs">{" / ".join(crumbs)}</p>'
-            f'<p class="actions"><a href="/zip/{url_path(rel_dir)}">Download this folder as zip</a>'
-            f'<a href="/sync?path={quote(rel_dir)}">Sync this folder</a>'
-            f'<span class="muted">{human_size(usage.free)} free of {human_size(usage.total)}</span></p>'
-            "<table><tr><th>Name</th><th>Size</th><th>Modified</th><th></th></tr>"
-            + "".join(rows)
-            + "</table>"
-        )
-        self.send_html(self.page(rel_dir or "workspace", body, session))
+        folder_qsync = ""
+        if primary_remote and rel_dir:
+            folder_qsync = (
+                f'<button type="button" class="sm primary" onclick=\'quickSync(this, '
+                f'{esc(json.dumps({"csrf": csrf, "direction": "push", "local": rel_dir, "remote": primary_remote}))})\'>'
+                f'Quick Push &rarr; {esc(primary_remote)}</button>'
+            )
+        body = f"""
+<div class="toolbar">
+  <div class="crumbs">{"".join(crumbs)}</div>
+  <div class="pills" style="margin-left:8px">{"".join(jumps)}</div>
+  <div class="spacer"></div>
+  <span class="muted" style="font-size:12px">{human_size(usage.free)} free / {human_size(usage.total)}</span>
+  {folder_qsync}
+  <a class="btn sm" href="/zip/{url_path(rel_dir)}">Zip folder</a>
+  <a class="btn sm" href="/sync?path={quote(rel_dir)}">Custom sync</a>
+</div>
+<div class="table-wrap">
+  <table class="dense">
+    <thead><tr><th>Name</th><th style="text-align:right">Size</th><th>Modified</th><th class="act">Actions</th></tr></thead>
+    <tbody>{"".join(rows)}</tbody>
+  </table>
+</div>
+<div class="modal-backdrop" id="img-modal" onclick="if(event.target===this)this.classList.remove('open')">
+  <div class="modal-box" style="width:auto;max-width:92vw">
+    <div class="modal-hdr"><h3 id="img-modal-title">Preview</h3><button type="button" class="sm" onclick="document.getElementById('img-modal').classList.remove('open')">✕</button></div>
+    <div class="modal-body" style="text-align:center"><img id="img-modal-el" style="max-width:86vw;max-height:76vh;border-radius:6px" alt=""></div>
+  </div>
+</div>
+<script>
+function previewImg(src, title) {{
+  document.getElementById('img-modal-title').textContent = title;
+  document.getElementById('img-modal-el').src = src;
+  document.getElementById('img-modal').classList.add('open');
+}}
+</script>
+"""
+        self.send_html(self.page(rel_dir or "Files", body, session, active_nav="files", embed=embed))
 
     def download(self, rel: str, inline: bool):
         target = resolve_rel(rel)
@@ -739,7 +1532,6 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.close_connection = True
 
-        # Stored, not deflated: images and safetensors barely compress and this keeps it disk-speed.
         with zipfile.ZipFile(StreamWriter(self.wfile), "w", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
             for dirpath, dirnames, filenames in os.walk(target):
                 dirnames.sort()
@@ -755,230 +1547,553 @@ class Handler(BaseHTTPRequestHandler):
                     except OSError as exc:
                         sys.stdout.write(f"[hub] zip skipped {file_path}: {exc}\n")
 
-    # ---------------------------------------------------------------- rclone
+    # ---------------------------------------------------------------- sync & status
 
-    def sync_page(self, session: str, local_path: str, message: str):
+    def sync_page(self, session: str, local_path: str, message: str, embed: bool = False, open_remotes: bool = False, focus_job: str = ""):
         csrf = csrf_for(session)
-        remotes = list_remotes()
-        remote_list = ", ".join(esc(r) for r in remotes) or '<span class="muted">none configured</span>'
-        options = "".join(f'<option value="{esc(r)}">' for r in remotes)
+        rem_details = remotes.remote_details()
+        primary = rem_details[0]["name"] if rem_details else ""
+        prefill_local = local_path.strip() or "ai-toolkit/output"
+        prefill_remote_path = remotes.remote_subpath(primary, prefill_local) if primary else prefill_local
+
+        rem_select_opts = "".join(
+            f'<option value="{esc(r["name"])}">{esc(r["name"])} ({esc(r["type"])} · {esc(r["default_dir"] or "/")})</option>'
+            for r in rem_details
+        ) or '<option value="">— configure a remote first —</option>'
 
         with JOBS_LOCK:
-            jobs = sorted((j for j in JOBS.values() if j["kind"] == "sync"), key=lambda j: j["started"], reverse=True)
-        jobs_html = self.jobs_table(jobs, "Transfer", "No transfers yet.")
-        msg = f"<p>{message}</p>" if message else ""
+            all_jobs = [serialize_job(j) for j in sorted(JOBS.values(), key=lambda j: j["started"], reverse=True)[:25]]
+
+        msg = f'<div class="banner">{message}</div>' if message else ""
+        rem_json = json.dumps(rem_details)
+        jobs_json = json.dumps(all_jobs)
 
         body = f"""{msg}
-<fieldset><legend>Transfer</legend>
-<form method="post" action="/sync/run">
-<input type="hidden" name="csrf" value="{csrf}">
-<label>Direction <select name="direction">
-<option value="push">workspace &rarr; remote</option>
-<option value="pull">remote &rarr; workspace</option></select></label>
-<label>Mode <select name="mode">
-<option value="copy">copy (never deletes)</option>
-<option value="sync">sync (makes destination identical, deletes extra files there)</option></select></label>
-<label>Workspace path <input name="local" size="60" value="{esc(local_path)}" placeholder="ai-toolkit/output/my_lora"></label>
-<label>Remote <input name="remote" list="remotes" required placeholder="gdrive"></label>
-<datalist id="remotes">{options}</datalist>
-<label>Remote path <input name="remote_path" size="60" placeholder="ai-toolkit/output/my_lora"></label>
-<button>Start</button></form></fieldset>
+<div class="toolbar">
+  <strong style="color:#fff">Quick Sync</strong>
+  <select id="qs-remote" style="min-width:190px">{rem_select_opts}</select>
+  <button type="button" class="sm primary" onclick="runPresetSync('push','ai-toolkit/output',this)" {"disabled" if not rem_details else ""}>⬆ Push Output Runs</button>
+  <button type="button" class="sm" onclick="runPresetSync('push','ai-toolkit/datasets',this)" {"disabled" if not rem_details else ""}>⬆ Push Datasets</button>
+  <button type="button" class="sm" onclick="runPresetSync('pull','ai-toolkit/datasets',this)" {"disabled" if not rem_details else ""}>⬇ Pull Datasets</button>
+  <button type="button" class="sm" onclick="runPresetSync('push','ai-toolkit/config',this)" {"disabled" if not rem_details else ""}>⬆ Push Configs</button>
+  <div class="spacer"></div>
+  <button type="button" class="sm accent pill" onclick="openRemotesModal()">⚙ Manage Remotes (<span id="rem-count">{len(rem_details)}</span>)</button>
+</div>
 
-<fieldset><legend>Transfers</legend>{jobs_html}</fieldset>
+<div class="card">
+  <div class="card-head">
+    <h3 class="card-title">Custom Rclone Transfer</h3>
+    <div class="pills">
+      <span class="muted" style="font-size:11.5px">Presets:</span>
+      <button type="button" class="pill" onclick="setLocalPreset('ai-toolkit/output')">output</button>
+      <button type="button" class="pill" onclick="setLocalPreset('ai-toolkit/datasets')">datasets</button>
+      <button type="button" class="pill" onclick="setLocalPreset('ai-toolkit/models')">models</button>
+      <button type="button" class="pill" onclick="setLocalPreset('ai-toolkit/config')">config</button>
+      <button type="button" class="pill" onclick="setLocalPreset('exports')">exports</button>
+    </div>
+  </div>
+  <form method="post" action="/sync/run" id="custom-sync-form">
+    <input type="hidden" name="csrf" value="{csrf}">
+    <div class="form-grid">
+      <div class="field"><span class="lbl">Direction</span>
+        <select name="direction">
+          <option value="push">Workspace &rarr; Cloud Remote</option>
+          <option value="pull">Cloud Remote &rarr; Workspace</option>
+        </select>
+      </div>
+      <div class="field"><span class="lbl">Mode</span>
+        <select name="mode">
+          <option value="copy">copy (safe, never deletes)</option>
+          <option value="sync">sync (mirror, deletes extras at dest)</option>
+        </select>
+      </div>
+      <div class="field"><span class="lbl">Remote</span>
+        <select name="remote" id="cs-remote" required>{rem_select_opts}</select>
+      </div>
+      <div class="field"><span class="lbl">Workspace path (<code>/workspace/...</code>)</span>
+        <input name="local" id="cs-local" value="{esc(prefill_local)}" required>
+      </div>
+      <div class="field"><span class="lbl">Remote destination path</span>
+        <input name="remote_path" id="cs-rpath" value="{esc(prefill_remote_path)}">
+      </div>
+      <div class="field"><span class="lbl">&nbsp;</span>
+        <button class="primary" type="submit" id="cs-submit" {"disabled" if not rem_details else ""}>Start Transfer</button>
+      </div>
+    </div>
+  </form>
+</div>
 
-<fieldset><legend>Remotes</legend>
-<p>Configured: {remote_list} &middot; <a href="/remotes">manage remotes</a></p>
-</fieldset>"""
-        self.send_html(self.page("Cloud sync", body, session))
+<div class="card">
+  <div class="card-head">
+    <h3 class="card-title">Active &amp; Recent Workspace Jobs</h3>
+    <span class="muted" style="font-size:12px" id="jobs-poll-lbl">Live updating</span>
+  </div>
+  <div id="jobs-container"></div>
+  <div id="job-log-drawer" style="display:none;margin-top:12px">
+    <div style="display:flex;align-items:center;justify-content:space-between">
+      <strong id="job-log-title" style="font-size:12.5px">Job log</strong>
+      <button type="button" class="sm" onclick="closeJobDrawer()">✕ Hide log</button>
+    </div>
+    <pre class="logbox" id="job-log-pre"></pre>
+  </div>
+</div>
+
+<div class="term-card">
+  <div class="term-bar">
+    <strong style="color:#fff;font-size:12.5px;margin-right:6px">Container Logs (<code>supervisorctl</code>)</strong>
+    <div class="term-tabs" id="term-tabs">
+      <button type="button" class="term-tab active" data-svc="aitk">aitk</button>
+      <button type="button" class="term-tab" data-svc="hub">hub</button>
+      <button type="button" class="term-tab" data-svc="aitk-init">aitk-init</button>
+      <button type="button" class="term-tab" data-svc="nginx">nginx</button>
+      <button type="button" class="term-tab" data-svc="sshd">sshd</button>
+      <button type="button" class="term-tab" data-svc="all">all</button>
+    </div>
+    <span id="svc-state-badge" class="badge">…</span>
+    <div class="spacer" style="flex:1"></div>
+    <select id="term-bytes" style="padding:2px 6px;font-size:11.5px">
+      <option value="16384">16 KB</option>
+      <option value="32768" selected>32 KB</option>
+      <option value="98304">96 KB</option>
+    </select>
+    <button type="button" class="sm" id="term-pause-btn" onclick="toggleTermPause()">Pause</button>
+    <button type="button" class="sm" onclick="restartSelectedSvc()">Restart service</button>
+  </div>
+  <pre class="term-out" id="term-out">Loading container logs…</pre>
+</div>
+
+{render_remotes_modal(csrf)}
+
+<script>
+(function(){{
+  const CSRF = {json.dumps(csrf)};
+  let REMOTES = {rem_json};
+  let rpathManual = false;
+  let activeJobLog = {json.dumps(focus_job)};
+  let currentSvc = 'aitk';
+  let termPaused = false;
+  let stickBottom = true;
+
+  const csRemote = document.getElementById('cs-remote');
+  const csLocal = document.getElementById('cs-local');
+  const csRpath = document.getElementById('cs-rpath');
+  const qsRemote = document.getElementById('qs-remote');
+
+  function computeRemoteSubpath(remoteName, localRel) {{
+    const rec = REMOTES.find(r => r.name === remoteName);
+    const base = rec ? (rec.default_dir || '') : 'ai-toolkit';
+    let rel = (localRel || '').trim().replace(/^\\/+|\\/+$/g, '');
+    if (!rel) return base;
+    if (base === 'ai-toolkit' || base.endsWith('/ai-toolkit')) {{
+      if (rel === 'ai-toolkit') return base;
+      if (rel.startsWith('ai-toolkit/')) rel = rel.slice('ai-toolkit/'.length);
+    }}
+    return base ? (base + '/' + rel) : rel;
+  }}
+
+  function syncDerivedPath() {{
+    if (!rpathManual) {{
+      csRpath.value = computeRemoteSubpath(csRemote.value, csLocal.value);
+    }}
+  }}
+  csRpath.addEventListener('input', () => {{ rpathManual = true; }});
+  csLocal.addEventListener('input', syncDerivedPath);
+  csRemote.addEventListener('change', () => {{ rpathManual = false; syncDerivedPath(); }});
+
+  window.setLocalPreset = function(p) {{
+    csLocal.value = p;
+    rpathManual = false;
+    syncDerivedPath();
+  }};
+
+  window.runPresetSync = function(dir, localRel, btn) {{
+    const rem = qsRemote.value;
+    if (!rem) {{ openRemotesModal(); return; }}
+    window.quickSync(btn, {{ csrf: CSRF, direction: dir, local: localRel, remote: rem }});
+  }};
+
+  window.onRemotesUpdated = function(list) {{
+    REMOTES = list || [];
+    document.getElementById('rem-count').textContent = REMOTES.length;
+    const opts = REMOTES.length
+      ? REMOTES.map(r => '<option value="' + escH(r.name) + '">' + escH(r.name) + ' (' + escH(r.type) + ' · ' + escH(r.default_dir || '/') + ')</option>').join('')
+      : '<option value="">— configure a remote first —</option>';
+    qsRemote.innerHTML = opts;
+    csRemote.innerHTML = opts;
+    document.querySelectorAll('.toolbar button[onclick^="runPresetSync"], #cs-submit').forEach(b => b.disabled = !REMOTES.length);
+    rpathManual = false;
+    syncDerivedPath();
+  }};
+
+  function escH(s) {{
+    return String(s ?? '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
+  }}
+
+  // Intercept Custom Transfer form to stay smooth on-page
+  document.getElementById('custom-sync-form').addEventListener('submit', async (ev) => {{
+    ev.preventDefault();
+    const btn = document.getElementById('cs-submit');
+    btn.disabled = true;
+    try {{
+      const body = new URLSearchParams(new FormData(ev.target));
+      const r = await fetch((window.HUB_BASE || '') + '/sync/run', {{
+        method: 'POST',
+        headers: {{ 'Accept': 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' }},
+        body: body.toString(),
+        credentials: 'same-origin'
+      }});
+      const data = await r.json();
+      if (!r.ok || data.error) alert(data.error || 'Transfer failed to start');
+      else {{
+        window.notifyJobStarted(data.job);
+        activeJobLog = data.job.id;
+        await window.refreshJobsNow();
+      }}
+    }} finally {{ btn.disabled = !REMOTES.length; }}
+  }});
+
+  function renderJobs(jobs) {{
+    const el = document.getElementById('jobs-container');
+    if (!jobs || !jobs.length) {{
+      el.innerHTML = '<p class="muted" style="margin:0">No sync, import, or export jobs in this session yet.</p>';
+      return;
+    }}
+    let html = '<div class="table-wrap"><table class="dense"><thead><tr><th>Job</th><th>Type</th><th>Summary</th><th>Progress</th><th>Status</th><th>Started</th><th class="act">Actions</th></tr></thead><tbody>';
+    jobs.forEach(j => {{
+      const stCls = j.status === 'running' ? 'running' : (j.status === 'done' ? 'done' : 'failed');
+      const pct = j.percent != null ? j.percent : (j.status === 'done' ? 100 : 0);
+      const pbar = (j.status === 'running' || j.percent != null)
+        ? '<div style="min-width:160px"><div class="pbar"><i style="width:' + pct + '%"></i></div><div class="muted" style="font-size:11px;margin-top:2px;max-width:240px;overflow:hidden;text-overflow:ellipsis">' + escH(j.progress_text || '') + '</div></div>'
+        : '<span class="muted" style="font-size:11.5px">' + escH(j.progress_text || '') + '</span>';
+      let acts = '<button type="button" class="sm" onclick="openJobDrawer(' + JSON.stringify(j.id) + ')">Logs</button>';
+      if (j.result_dataset && j.status === 'done') {{
+        const dsPath = '/datasets/' + encodeURIComponent(j.result_dataset);
+        acts = '<a class="btn sm primary" href="/~' + dsPath + '" target="_top" onclick="return openInAitk(' + JSON.stringify(dsPath) + ', event)">Open in AI Toolkit ↗</a>' + acts;
+      }}
+      if (j.status === 'running') {{
+        acts += '<button type="button" class="sm danger" onclick="stopJob(' + JSON.stringify(j.id) + ')">Stop</button>';
+      }}
+      html += '<tr>' +
+        '<td class="mono">' + escH(j.id) + '</td>' +
+        '<td><span class="badge">' + escH(j.kind) + '</span></td>' +
+        '<td class="name-cell" title="' + escH(j.summary) + '">' + escH(j.summary) + '</td>' +
+        '<td>' + pbar + '</td>' +
+        '<td><span class="badge ' + stCls + '">' + escH(j.status) + '</span></td>' +
+        '<td class="date">' + escH(j.started_str || '') + '</td>' +
+        '<td class="act"><div class="act-row">' + acts + '</div></td></tr>';
+    }});
+    html += '</tbody></table></div>';
+    el.innerHTML = html;
+  }}
+
+  window.openJobDrawer = async function(id) {{
+    activeJobLog = id;
+    document.getElementById('job-log-drawer').style.display = 'block';
+    const r = await fetch((window.HUB_BASE || '') + '/api/job?id=' + encodeURIComponent(id), {{ credentials: 'same-origin' }});
+    if (r.ok) {{
+      const d = await r.json();
+      document.getElementById('job-log-title').textContent = 'Job ' + d.job.id + ' — ' + d.job.summary + ' (' + d.job.status + ')';
+      const pre = document.getElementById('job-log-pre');
+      pre.textContent = d.job.tail || '(empty)';
+      pre.scrollTop = pre.scrollHeight;
+    }}
+  }};
+
+  window.closeJobDrawer = function() {{
+    activeJobLog = '';
+    document.getElementById('job-log-drawer').style.display = 'none';
+  }};
+
+  window.stopJob = async function(id) {{
+    const body = new URLSearchParams({{ csrf: CSRF }});
+    await fetch((window.HUB_BASE || '') + '/jobs/stop/' + encodeURIComponent(id), {{
+      method: 'POST',
+      headers: {{ 'Accept': 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' }},
+      body: body.toString(),
+      credentials: 'same-origin'
+    }});
+    window.refreshJobsNow();
+  }};
+
+  window.refreshJobsNow = async function() {{
+    try {{
+      const r = await fetch((window.HUB_BASE || '') + '/api/status', {{ credentials: 'same-origin' }});
+      if (!r.ok) return;
+      const d = await r.json();
+      renderJobs(d.jobs || []);
+      if (activeJobLog) window.openJobDrawer(activeJobLog);
+    }} catch (e) {{}}
+  }};
+
+  renderJobs({jobs_json});
+  if (activeJobLog) window.openJobDrawer(activeJobLog);
+  setInterval(window.refreshJobsNow, 3000);
+
+  // Realtime supervisorctl terminal
+  const termOut = document.getElementById('term-out');
+  termOut.addEventListener('scroll', () => {{
+    stickBottom = (termOut.scrollHeight - termOut.scrollTop - termOut.clientHeight) < 28;
+  }});
+
+  document.querySelectorAll('#term-tabs .term-tab').forEach(btn => {{
+    btn.addEventListener('click', () => {{
+      document.querySelectorAll('#term-tabs .term-tab').forEach(b => b.classList.toggle('active', b === btn));
+      currentSvc = btn.dataset.svc;
+      stickBottom = true;
+      pollLogs();
+    }});
+  }});
+
+  window.toggleTermPause = function() {{
+    termPaused = !termPaused;
+    document.getElementById('term-pause-btn').textContent = termPaused ? 'Resume' : 'Pause';
+    if (!termPaused) pollLogs();
+  }};
+
+  window.restartSelectedSvc = async function() {{
+    if (currentSvc === 'all') {{ alert('Select a specific service tab (e.g. aitk) to restart.'); return; }}
+    if (!confirm('Restart service "' + currentSvc + '" via supervisorctl?')) return;
+    const body = new URLSearchParams({{ csrf: CSRF, service: currentSvc }});
+    const r = await fetch((window.HUB_BASE || '') + '/service/restart', {{
+      method: 'POST',
+      headers: {{ 'Accept': 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' }},
+      body: body.toString(),
+      credentials: 'same-origin'
+    }});
+    const d = await r.json();
+    if (!r.ok || d.error) alert(d.error || 'Restart failed');
+    else setTimeout(pollLogs, 600);
+  }};
+
+  async function pollLogs() {{
+    if (termPaused) return;
+    const maxB = document.getElementById('term-bytes').value;
+    try {{
+      const r = await fetch((window.HUB_BASE || '') + '/api/logs?service=' + encodeURIComponent(currentSvc) + '&bytes=' + maxB, {{ credentials: 'same-origin' }});
+      if (!r.ok) return;
+      const d = await r.json();
+      termOut.textContent = d.logs || '';
+      if (stickBottom) termOut.scrollTop = termOut.scrollHeight;
+      const badge = document.getElementById('svc-state-badge');
+      const rec = (d.services || []).find(s => s.name === currentSvc);
+      if (rec) {{
+        badge.textContent = rec.state;
+        badge.className = 'badge ' + rec.state;
+      }} else {{
+        badge.textContent = currentSvc === 'all' ? (d.services || []).length + ' services' : 'unknown';
+        badge.className = 'badge';
+      }}
+    }} catch (e) {{}}
+  }}
+
+  pollLogs();
+  setInterval(pollLogs, 2000);
+  if ({json.dumps(open_remotes)}) window.openRemotesModal();
+}})();
+</script>
+"""
+        self.send_html(self.page("Sync & Status", body, session, active_nav="sync", embed=embed))
+
+    def _launch_rclone_transfer(self, mode: str, direction: str, remote: str, remote_path: str, local_rel: str) -> tuple[dict | None, str | None]:
+        if mode not in ("copy", "sync") or direction not in ("push", "pull"):
+            return None, "Invalid mode or direction."
+        if not REMOTE_NAME_RE.match(remote) or remote not in list_remotes():
+            return None, f"Remote '{remote}' is not configured."
+        local = resolve_rel(local_rel)
+        if local is None:
+            return None, "Workspace path is outside /workspace."
+        if direction == "push" and not local.exists():
+            return None, f"Workspace path '{local_rel}' does not exist yet."
+        if direction == "pull":
+            local.mkdir(parents=True, exist_ok=True)
+
+        rbin = remotes.rclone_bin()
+        remote_spec = f"{remote}:{remote_path}"
+        src, dst = (str(local), remote_spec) if direction == "push" else (remote_spec, str(local))
+        if direction == "push" and local.is_file():
+            cmd = [rbin, "copyto", src, f"{remote}:{remote_path or local.name}"]
+        else:
+            cmd = [rbin, mode, src, dst]
+        cmd += remotes.transfer_flags(remote) + ["--stats", "2s", "--stats-one-line", "--stats-log-level", "NOTICE"]
+
+        job_id = start_job("sync", f"{mode} {cmd[2]} -> {cmd[3]}", cmd)
+        return serialize_job(JOBS[job_id]), None
 
     def start_transfer(self, form: dict[str, str], session: str):
         mode = form.get("mode", "copy")
         direction = form.get("direction", "push")
         remote = form.get("remote", "").strip().rstrip(":")
-        remote_path = form.get("remote_path", "").strip().lstrip("/")
         local_rel = form.get("local", "").strip()
-        if mode not in ("copy", "sync") or direction not in ("push", "pull"):
-            return self.sync_page(session, local_rel, '<span class="err">Invalid mode or direction.</span>')
-        if not REMOTE_NAME_RE.match(remote):
-            return self.sync_page(session, local_rel, '<span class="err">Invalid remote name.</span>')
-        local = resolve_rel(local_rel)
-        if local is None:
-            return self.sync_page(session, local_rel, '<span class="err">Workspace path is outside the workspace.</span>')
-        if direction == "push" and not local.exists():
-            return self.sync_page(session, local_rel, '<span class="err">Workspace path does not exist.</span>')
-        if direction == "pull":
-            local.mkdir(parents=True, exist_ok=True)
+        remote_path = form.get("remote_path", "").strip().lstrip("/")
+        if not remote_path and remote:
+            remote_path = remotes.remote_subpath(remote, local_rel)
+        job_dict, err = self._launch_rclone_transfer(mode, direction, remote, remote_path, local_rel)
+        if err:
+            if self.wants_json():
+                return self.send_json({"error": err}, 400)
+            return self.sync_page(session, local_rel, f'<span class="err">{esc(err)}</span>')
+        if self.wants_json():
+            return self.send_json({"ok": True, "job": job_dict})
+        self.redirect(f"/sync?job={job_dict['id']}")
 
-        remote_spec = f"{remote}:{remote_path}"
-        src, dst = (str(local), remote_spec) if direction == "push" else (remote_spec, str(local))
-        if direction == "push" and local.is_file():
-            cmd = ["rclone", "copyto", src, f"{remote}:{remote_path or local.name}"]
-        else:
-            cmd = ["rclone", mode, src, dst]
-        cmd += ["--stats", "10s", "--stats-one-line", "--stats-log-level", "NOTICE"]
+    def quick_sync(self, form: dict[str, str], session: str):
+        direction = form.get("direction", "push")
+        local_rel = form.get("local", "ai-toolkit/output").strip()
+        rem_list = list_remotes()
+        remote = form.get("remote", "").strip().rstrip(":") or (rem_list[0] if rem_list else "")
+        if not remote:
+            return self.send_json({"error": "No remotes configured yet — open Manage Remotes first."}, 400)
+        remote_path = remotes.remote_subpath(remote, local_rel)
+        if direction == "push":
+            target = resolve_rel(local_rel)
+            if target is not None and not target.exists():
+                target.mkdir(parents=True, exist_ok=True)
+        job_dict, err = self._launch_rclone_transfer("copy", direction, remote, remote_path, local_rel)
+        if err:
+            return self.send_json({"error": err}, 400)
+        self.send_json({"ok": True, "job": job_dict})
 
-        job_id = start_job("sync", f"{mode} {cmd[2]} -> {cmd[3]}", cmd)
-        self.redirect(f"/jobs/{job_id}")
+    def service_restart(self, form: dict[str, str]):
+        svc = form.get("service", "").strip()
+        if svc not in ("aitk", "hub", "sshd"):
+            return self.send_json({"error": f"Restarting '{svc}' from the UI is not permitted."}, 400)
+        if svc == "hub":
+            threading.Thread(
+                target=lambda: (time.sleep(0.3), subprocess.run(["supervisorctl", "-c", SUPERVISOR_CONF, "restart", "hub"], check=False)),
+                daemon=True,
+            ).start()
+            return self.send_json({"ok": True, "message": "Restarting hub…"})
+        out = subprocess.run(["supervisorctl", "-c", SUPERVISOR_CONF, "restart", svc], capture_output=True, text=True, timeout=15)
+        if out.returncode != 0:
+            return self.send_json({"error": (out.stderr or out.stdout).strip() or "supervisorctl restart failed"}, 500)
+        self.send_json({"ok": True, "message": out.stdout.strip()})
 
     def jobs_table(self, jobs: list[dict], label: str, empty: str) -> str:
-        rows = "".join(
-            f'<tr><td><a href="/jobs/{j["id"]}">{j["id"]}</a></td><td class="name">{esc(j["summary"])}</td>'
-            f'<td>{esc(j["status"])}</td><td class="muted">{datetime.fromtimestamp(j["started"]).strftime("%H:%M:%S")}</td></tr>'
-            for j in jobs
-        )
+        rows = []
+        for j in jobs:
+            sj = serialize_job(j)
+            st_cls = "running" if sj["status"] == "running" else ("done" if sj["status"] == "done" else "failed")
+            open_btn = ""
+            if sj["result_dataset"] and sj["status"] == "done":
+                ds_url = f"/datasets/{quote(sj['result_dataset'])}"
+                open_btn = (
+                    f'<a class="btn sm primary" href="/~{ds_url}" target="_top" '
+                    f'onclick="return openInAitk({esc(json.dumps(ds_url))}, event)">Open in AI Toolkit ↗</a>'
+                )
+            rows.append(
+                f'<tr><td class="mono"><a href="/jobs/{sj["id"]}">{sj["id"]}</a></td>'
+                f'<td class="name-cell">{esc(sj["summary"])}</td>'
+                f'<td><span class="badge {st_cls}">{esc(sj["status"])}</span> <span class="muted" style="font-size:11.5px">{esc(sj["progress_text"])}</span></td>'
+                f'<td class="date">{sj["started_str"]}</td>'
+                f'<td class="act"><div class="act-row">{open_btn}<a class="btn sm" href="/jobs/{sj["id"]}">log</a></div></td></tr>'
+            )
         if not rows:
-            return f'<p class="muted">{esc(empty)}</p>'
-        return f"<table><tr><th>Job</th><th>{esc(label)}</th><th>Status</th><th>Started</th></tr>{rows}</table>"
+            return f'<p class="muted" style="margin:0">{esc(empty)}</p>'
+        return (
+            f'<div class="table-wrap"><table class="dense"><thead><tr><th>Job</th><th>{esc(label)}</th>'
+            f'<th>Status</th><th>Started</th><th class="act"></th></tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
+        )
 
-    def job_page(self, job_id: str, session: str):
+    def job_page(self, job_id: str, session: str, embed: bool = False):
         job = JOBS.get(job_id)
         if not job:
             return self.send_error(404)
-        try:
-            with open(job["log"], "rb") as log:
-                log.seek(0, os.SEEK_END)
-                size = log.tell()
-                log.seek(max(0, size - 64 * 1024))
-                tail = log.read().decode("utf-8", errors="replace")
-        except OSError:
-            tail = ""
-        running = job["status"] == "running"
+        sj = serialize_job(job, include_tail=True)
+        running = sj["status"] == "running"
         stop = (
-            f'<form method="post" action="/jobs/stop/{job_id}"><input type="hidden" name="csrf" value="{csrf_for(session)}">'
-            '<button class="danger">Stop</button></form>'
+            f'<form method="post" action="/jobs/stop/{job_id}" style="display:inline">'
+            f'<input type="hidden" name="csrf" value="{csrf_for(session)}">'
+            '<button class="danger sm">Stop Job</button></form>'
             if running
             else ""
         )
-        css_class = "ok" if job["status"] == "done" else ("" if running else "err")
-        back = '<a href="/datasets">&larr; Datasets</a>' if job["kind"] == "dataset" else '<a href="/sync">&larr; Cloud sync</a>'
+        aitk_cta = ""
+        if sj["result_dataset"] and sj["status"] == "done":
+            ds_url = f"/datasets/{quote(sj['result_dataset'])}"
+            aitk_cta = (
+                f'<div class="banner ok-b">'
+                f'<span>Dataset <strong>{esc(sj["result_dataset"])}</strong> is ready in AI Toolkit.</span>'
+                f'<div class="act-row">'
+                f'<a class="btn sm primary" href="/~{ds_url}" target="_top" onclick="return openInAitk({esc(json.dumps(ds_url))}, event)">Open {esc(sj["result_dataset"])} in AI Toolkit ↗</a>'
+                f'<a class="btn sm" href="/~/jobs/new" target="_top" onclick="return openInAitk(\'/jobs/new\', event)">New Training Job ↗</a>'
+                f'</div></div>'
+            )
+        st_cls = "running" if running else ("done" if sj["status"] == "done" else "failed")
+        back = '<a class="btn sm" href="/datasets">&larr; Datasets</a>' if job["kind"] == "dataset" else '<a class="btn sm" href="/sync">&larr; Sync &amp; Status</a>'
+        pct = sj["percent"] if sj["percent"] is not None else (100 if sj["status"] == "done" else 0)
         body = (
-            f'<p>{back}</p><h3>{esc(job["summary"])}</h3>'
-            f'<p>Status: <span class="{css_class}">{esc(job["status"])}</span></p>{stop}<pre>{esc(tail)}</pre>'
+            f'<div class="toolbar">{back}<strong style="color:#fff">{esc(sj["summary"])}</strong>'
+            f'<span class="badge {st_cls}">{esc(sj["status"])}</span><div class="spacer"></div>{stop}</div>'
+            f'{aitk_cta}'
+            f'<div class="card">'
+            f'<div class="pbar" style="margin-bottom:8px"><i style="width:{pct}%"></i></div>'
+            f'<div class="muted" style="font-size:12px">{esc(sj["progress_text"])}</div>'
+            f'<pre class="logbox">{esc(sj["tail"])}</pre></div>'
         )
-        self.send_html(self.page(f"Job {job_id}", body, session, refresh=5 if running else None))
+        self.send_html(self.page(f"Job {job_id}", body, session, active_nav="datasets" if job["kind"] == "dataset" else "sync", refresh=3 if running else None, embed=embed))
 
     def stop_job(self, job_id: str):
         job = JOBS.get(job_id)
         if not job:
-            return self.send_error(404)
+            return self.send_json({"error": "not found"}, 404) if self.wants_json() else self.send_error(404)
         job["cancel"].set()
         proc = job.get("proc")
         if proc and proc.poll() is None:
             proc.terminate()
+        if self.wants_json():
+            return self.send_json({"ok": True, "job": serialize_job(job)})
         self.redirect(f"/jobs/{job_id}")
 
-    # ---------------------------------------------------------------- remotes
+    # ---------------------------------------------------------------- remotes API & actions
 
-    def remotes_page(self, session: str, message: str):
-        csrf = csrf_for(session)
-        hidden = f'<input type="hidden" name="csrf" value="{csrf}">'
-        configured = remotes.remotes()
-        rows = "".join(
-            f'<tr><td>{esc(name)}</td><td class="muted">{esc(kind)}</td><td class="actions">'
-            f'<form method="post" action="/remotes/test" style="display:inline">{hidden}<input type="hidden" name="name" value="{esc(name)}"><button>Test</button></form> '
-            f'<form method="post" action="/remotes/delete" style="display:inline">{hidden}<input type="hidden" name="name" value="{esc(name)}"><button class="danger">Delete</button></form>'
-            f'</td></tr>'
-            for name, kind in configured
-        )
-        table = f"<table><tr><th>Name</th><th>Type</th><th></th></tr>{rows}</table>" if rows else '<p class="muted">No remotes yet.</p>'
-
-        provider_options = "".join(f'<option value="{k}">{esc(v["label"])}</option>' for k, v in remotes.OAUTH_PROVIDERS.items())
-        if OAUTH.active() and OAUTH.sign_in_url:
-            label = remotes.OAUTH_PROVIDERS[OAUTH.provider]["label"]
-            oauth_html = f"""<p>Connecting <strong>{esc(label)}</strong> as <code>{esc(OAUTH.name)}</code>.</p>
-<ol>
-<li><a href="{esc(OAUTH.sign_in_url)}" target="_blank" rel="noopener noreferrer">Open the {esc(label)} sign-in page</a> and allow access.</li>
-<li>The browser then lands on an address starting with <code>http://127.0.0.1:53682/</code> that fails to load. That is expected:
-copy the whole address from the address bar and paste it here.</li>
-</ol>
-<form method="post" action="/remotes/oauth-finish">{hidden}
-<label>Address <input name="callback" size="90" required placeholder="http://127.0.0.1:53682/?state=...&amp;code=..."></label>
-<button>Finish</button></form>
-<form method="post" action="/remotes/oauth-cancel">{hidden}<button class="danger">Cancel</button></form>"""
-        else:
-            oauth_html = f"""<form method="post" action="/remotes/oauth-start">{hidden}
-<label>Service <select name="provider">{provider_options}</select></label>
-<label>Remote name <input name="name" required placeholder="gdrive"></label>
-<details><summary>Own OAuth client (optional)</summary>
-<p class="muted">rclone's shared Google Drive client is being rate limited; your own Google Cloud OAuth client avoids that.
-Use redirect URI <code>http://127.0.0.1:53682/</code>.</p>
-<label>Client ID <input name="client_id" size="60"></label>
-<label>Client secret <input name="client_secret" size="60"></label></details>
-<button>Sign in</button></form>"""
-
-        s3_options = "".join(f'<option value="{k}">{esc(v)}</option>' for k, v in remotes.S3_PROVIDERS.items())
-        raw = remotes.read_raw()
-        msg = f"<p>{message}</p>" if message else ""
-        body = f"""{msg}
-<fieldset><legend>Remotes</legend>{table}
-<p class="muted">Config: <code>{esc(remotes.config_path())}</code> (on the workspace volume, so remotes survive pod restarts).</p></fieldset>
-
-<fieldset><legend>Google Drive, Dropbox, Box</legend>{oauth_html}</fieldset>
-
-<fieldset><legend>S3-compatible (S3, R2, Wasabi, MinIO...)</legend>
-<form method="post" action="/remotes/s3">{hidden}
-<label>Remote name <input name="name" required placeholder="r2"></label>
-<label>Provider <select name="provider">{s3_options}</select></label>
-<label>Access key ID <input name="access_key_id" size="50" required></label>
-<label>Secret access key <input type="password" name="secret_access_key" size="50" required></label>
-<label>Region <input name="region" placeholder="auto / us-east-1"></label>
-<label>Endpoint <input name="endpoint" size="60" placeholder="https://&lt;account&gt;.r2.cloudflarestorage.com (empty for AWS)"></label>
-<button>Save</button></form></fieldset>
-
-<fieldset><legend>Backblaze B2</legend>
-<form method="post" action="/remotes/b2">{hidden}
-<label>Remote name <input name="name" required placeholder="b2"></label>
-<label>Key ID <input name="account" size="50" required></label>
-<label>Application key <input type="password" name="key" size="50" required></label>
-<button>Save</button></form></fieldset>
-
-<fieldset><legend>SFTP (your own server or NAS)</legend>
-<form method="post" action="/remotes/sftp">{hidden}
-<label>Remote name <input name="name" required placeholder="nas"></label>
-<label>Host <input name="host" required></label>
-<label>Port <input name="port" value="22" size="6"></label>
-<label>User <input name="user" required></label>
-<label>Password <input type="password" name="password"></label>
-<label>Private key (PEM, instead of a password) <textarea name="key_pem" rows="4" cols="70"></textarea></label>
-<button>Save</button></form></fieldset>
-
-<fieldset><legend>Token from <code>rclone authorize</code></legend>
-<form method="post" action="/remotes/token">{hidden}
-<label>Remote name <input name="name" required></label>
-<label>Type <input name="type" required placeholder="drive, dropbox, onedrive, box, pcloud..."></label>
-<label>Token JSON <textarea name="token" rows="3" cols="70" required></textarea></label>
-<button>Save</button></form></fieldset>
-
-<fieldset><legend>rclone.conf</legend>
-<details><summary>Edit the whole file</summary>
-<form method="post" action="/remotes/raw">{hidden}
-<textarea name="config" rows="16" cols="90">{esc(raw)}</textarea><br>
-<button class="danger">Save rclone.conf</button></form></details></fieldset>"""
-        self.send_html(self.page("Remotes", body, session))
+    def _remotes_reply(self, session: str, message: str = "", error: str = "", status: int = 200):
+        if self.wants_json():
+            payload = {
+                "ok": not bool(error),
+                "message": message,
+                "error": error,
+                "remotes": remotes.remote_details(),
+                "oauth": OAUTH.state_dict(),
+                "raw": remotes.read_raw(),
+            }
+            return self.send_json(payload, status if error else 200)
+        banner = f'<span class="err">{esc(error)}</span>' if error else f'<span class="ok">{esc(message)}</span>'
+        return self.sync_page(session, "", banner, open_remotes=True)
 
     def remotes_post(self, action: str, form: dict[str, str], session: str):
         name = form.get("name", "").strip()
+        default_dir = form.get("default_dir", remotes.DEFAULT_SYNC_DIR)
         try:
+            if action == "set-default-dir":
+                remotes.set_default_dir(name, default_dir)
+                return self._remotes_reply(session, message=f"Saved default sync dir for {name}: {remotes.default_dir_for(name) or '/'}")
             if action == "test":
                 error = check_remote(name) if remotes.NAME_RE.match(name) else "invalid remote name"
                 if error:
-                    return self.remotes_page(session, f'<span class="err">{esc(name)}: {esc(error)}</span>')
-                return self.remotes_page(session, f'<span class="ok">{esc(name)} is reachable.</span>')
+                    return self._remotes_reply(session, error=f"{name}: {error}", status=400)
+                return self._remotes_reply(session, message=f"{name} is reachable.")
             if action == "delete":
                 remotes.delete_remote(name)
-                return self.remotes_page(session, f'<span class="ok">Deleted {esc(name)}.</span>')
+                return self._remotes_reply(session, message=f"Deleted remote {name}.")
             if action == "oauth-start":
-                OAUTH.start(form.get("provider", ""), name, form.get("client_id", "").strip(), form.get("client_secret", "").strip())
-                return self.redirect("/remotes")
+                OAUTH.start(
+                    form.get("provider", ""),
+                    name,
+                    form.get("client_id", "").strip(),
+                    form.get("client_secret", "").strip(),
+                    default_dir=default_dir,
+                )
+                return self._remotes_reply(session, message=f"Sign-in ready for {name} — open the authorization link below.")
             if action == "oauth-finish":
                 remote = OAUTH.name
                 values = OAUTH.finish(form.get("callback", ""))
                 error = check_remote(remote)
-                state = f'<span class="err">saved, but the test listing failed: {esc(error)}</span>' if error else '<span class="ok">connected and reachable.</span>'
-                return self.remotes_page(session, f'Remote <code>{esc(remote)}</code> ({esc(values["type"])}) {state}')
+                if error:
+                    return self._remotes_reply(session, error=f"Remote {remote} ({values['type']}) saved, but test failed: {error}", status=400)
+                return self._remotes_reply(session, message=f"Remote {remote} ({values['type']}) connected and reachable.")
             if action == "oauth-cancel":
                 OAUTH.cancel()
-                return self.redirect("/remotes")
+                return self._remotes_reply(session, message="Cancelled OAuth sign-in.")
             if action == "s3":
                 provider = form.get("provider", "")
                 if provider not in remotes.S3_PROVIDERS:
@@ -990,14 +2105,18 @@ Use redirect URI <code>http://127.0.0.1:53682/</code>.</p>
                     "secret_access_key": form.get("secret_access_key", "").strip(),
                     "region": form.get("region", "").strip(),
                     "endpoint": form.get("endpoint", "").strip(),
-                })
+                }, default_dir=default_dir)
             elif action == "b2":
-                remotes.set_remote(name, {"type": "b2", "account": form.get("account", "").strip(), "key": form.get("key", "").strip()})
+                remotes.set_remote(
+                    name,
+                    {"type": "b2", "account": form.get("account", "").strip(), "key": form.get("key", "").strip()},
+                    default_dir=default_dir,
+                )
             elif action == "sftp":
                 values = {
                     "type": "sftp",
                     "host": form.get("host", "").strip(),
-                    "port": form.get("port", "").strip(),
+                    "port": form.get("port", "22").strip() or "22",
                     "user": form.get("user", "").strip(),
                 }
                 if not values["host"] or not values["user"]:
@@ -1009,7 +2128,7 @@ Use redirect URI <code>http://127.0.0.1:53682/</code>.</p>
                     values["pass"] = remotes.obscure(password)
                 if key_pem:
                     values["key_pem"] = key_pem.replace("\r\n", "\n").replace("\n", "\\n")
-                remotes.set_remote(name, values)
+                remotes.set_remote(name, values, default_dir=default_dir)
             elif action == "token":
                 kind = form.get("type", "").strip()
                 if not re.fullmatch(r"[a-z0-9]+", kind):
@@ -1018,115 +2137,316 @@ Use redirect URI <code>http://127.0.0.1:53682/</code>.</p>
                 values = {"type": kind, "token": token}
                 if kind == "drive":
                     values["scope"] = "drive"
-                remotes.set_remote(name, values)
+                remotes.set_remote(name, values, default_dir=default_dir)
             elif action == "raw":
                 remotes.write_raw(form.get("config", ""))
-                return self.remotes_page(session, '<span class="ok">rclone.conf saved.</span>')
+                return self._remotes_reply(session, message="rclone.conf saved.")
             else:
                 return self.send_error(404)
         except json.JSONDecodeError:
-            return self.remotes_page(session, '<span class="err">Token is not valid JSON.</span>')
+            return self._remotes_reply(session, error="Token is not valid JSON.", status=400)
         except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
-            return self.remotes_page(session, f'<span class="err">{esc(exc)}</span>')
+            return self._remotes_reply(session, error=str(exc), status=400)
         error = check_remote(name)
         if error:
-            return self.remotes_page(session, f'<span class="err">Saved {esc(name)}, but the test listing failed: {esc(error)}</span>')
-        self.remotes_page(session, f'<span class="ok">Saved {esc(name)}; it is reachable.</span>')
+            return self._remotes_reply(session, error=f"Saved {name}, but reachability check failed: {error}", status=400)
+        return self._remotes_reply(session, message=f"Saved {name} (default dir: {remotes.default_dir_for(name) or '/'}) — reachable.")
 
     # ---------------------------------------------------------------- pod
 
-    def pod_page(self, session: str, message: str):
+    def pod_page(self, session: str, message: str, embed: bool = False):
         info = pod.info()
         hidden = f'<input type="hidden" name="csrf" value="{csrf_for(session)}">'
         rows = [
-            ("Pod", info["pod_id"] or "not on RunPod"),
-            ("Data center", info["datacenter"]),
-            ("Host", info["hostname"]),
+            ("Pod ID", info["pod_id"] or "local / non-RunPod"),
+            ("Datacenter", info["datacenter"] or "—"),
+            ("Hostname", info["hostname"] or "—"),
             ("GPUs / CPUs", f'{info["gpu_count"] or "?"} / {info["cpu_count"] or "?"}'),
             ("CUDA / PyTorch", f'{info["cuda_version"] or "?"} / {info["pytorch_version"] or "?"}'),
             ("Public IP", info["public_ip"] or "none (proxy only)"),
             ("TCP ports", ", ".join(f"{k} → {v}" for k, v in info["tcp_ports"].items()) or "none"),
-            ("Network volume", info["volume_id"] or "none: /workspace is this pod's own volume and is deleted with the pod"),
+            ("Network volume", info["volume_id"] or "pod-local /workspace (deleted if pod is terminated)"),
             ("SSH keys", str(info["ssh_keys"])),
         ]
-        table = "".join(f"<tr><th>{esc(k)}</th><td>{esc(v)}</td></tr>" for k, v in rows)
-        links = ""
-        if info["dashboard_url"]:
-            links += f'<p>Dashboard: <a href="{esc(info["dashboard_url"])}">{esc(info["dashboard_url"])}</a></p>'
+        table = "".join(f'<tr><th style="width:160px">{esc(k)}</th><td>{esc(v)}</td></tr>' for k, v in rows)
         commands = info["commands"]
+        cmd_html = ""
         if commands:
-            links += (
-                f'<p>SSH:</p><pre>{esc(commands["ssh"])}</pre>'
-                f'<p>Pull every training run to your machine:</p><pre>{esc(commands["pull_runs"])}</pre>'
-                f'<p>Push a dataset folder:</p><pre>{esc(commands["push_dataset"])}</pre>'
+            cmd_html = (
+                f'<p class="muted" style="margin:0 0 4px">SSH</p><!--email_off--><pre class="logbox" style="margin:0 0 10px">{esc(commands["ssh"])}</pre><!--/email_off-->'
+                f'<p class="muted" style="margin:0 0 4px">Pull training runs</p><!--email_off--><pre class="logbox" style="margin:0 0 10px">{esc(commands["pull_runs"])}</pre><!--/email_off-->'
+                f'<p class="muted" style="margin:0 0 4px">Push dataset folder</p><!--email_off--><pre class="logbox" style="margin:0">{esc(commands["push_dataset"])}</pre><!--/email_off-->'
             )
         else:
-            links += '<p class="muted">No public SSH port. Expose 22/tcp on the pod with a public IP to get SSH and rsync commands.</p>'
+            cmd_html = '<p class="muted">Expose TCP port 22 with a public IP on RunPod for direct SSH &amp; rsync commands.</p>'
+
         if info["can_control"]:
             controls = (
-                f'<form method="post" action="/pod/restart">{hidden}<button>Restart container</button></form>'
-                '<p class="muted">Restarts this container: running training stops, /workspace is kept.</p>'
-                f'<form method="post" action="/pod/stop">{hidden}<button class="danger">Stop pod</button></form>'
-                '<p class="muted">Stops GPU billing. The container disk is reset; /workspace is kept for a later start.</p>'
+                f'<div class="act-row" style="justify-content:flex-start">'
+                f'<form method="post" action="/pod/restart">{hidden}<button onclick="return confirm(\'Restart container? Running training stops; /workspace is preserved.\')">Restart Container</button></form>'
+                f'<form method="post" action="/pod/stop">{hidden}<button class="danger" onclick="return confirm(\'Stop pod? Billing stops; container disk resets; /workspace is kept.\')">Stop Pod</button></form>'
+                f'</div>'
             )
         else:
-            controls = '<p class="muted">RUNPOD_API_KEY is not available, so the pod cannot be controlled from here.</p>'
-        msg = f"<p>{message}</p>" if message else ""
-        body = f"""{msg}
-<fieldset><legend>Pod</legend><table>{table}</table></fieldset>
-<fieldset><legend>Connect</legend>{links}</fieldset>
-<fieldset><legend>Control</legend>{controls}</fieldset>"""
-        self.send_html(self.page("Pod", body, session))
+            controls = '<p class="muted" style="margin:0">RUNPOD_API_KEY not set in this environment.</p>'
+
+        msg = f'<div class="banner">{message}</div>' if message else ""
+        body = (
+            f'{msg}<div class="card"><h3 class="card-title" style="margin-bottom:10px">Pod Environment</h3>'
+            f'<div class="table-wrap"><table class="dense"><tbody>{table}</tbody></table></div></div>'
+            f'<div class="card"><h3 class="card-title" style="margin-bottom:10px">SSH &amp; Rsync Commands</h3>{cmd_html}</div>'
+            f'<div class="card"><h3 class="card-title" style="margin-bottom:10px">Power Controls</h3>{controls}</div>'
+        )
+        self.send_html(self.page("Pod", body, session, embed=embed))
 
     def pod_action(self, action: str, session: str):
         try:
             status = pod.action(action)
         except (ValueError, RuntimeError) as exc:
+            if self.wants_json():
+                return self.send_json({"error": str(exc)}, 400)
             return self.pod_page(session, f'<span class="err">{esc(exc)}</span>')
+        if self.wants_json():
+            return self.send_json({"ok": True, "action": action, "status": status})
         self.pod_page(session, f'<span class="ok">{esc(action)} requested: {esc(status)}.</span>')
 
     # ---------------------------------------------------------------- datasets
 
-    def datasets_page(self, session: str, message: str):
+    def datasets_page(self, session: str, message: str, embed: bool = False):
         csrf = csrf_for(session)
         root = datasets.datasets_root()
+        rem_details = remotes.remote_details()
+        primary_remote = rem_details[0]["name"] if rem_details else ""
+
         pending = sorted(UPLOAD_DIR.glob("*.zip")) if UPLOAD_DIR.is_dir() else []
         pending_rows = "".join(
-            f'<tr><td class="name">{esc(p.name)}</td><td>{human_size(p.stat().st_size)}</td>'
-            f'<td class="actions"><a href="/datasets/plan?path={quote(rel_of(p))}">import</a></td></tr>'
+            f'<tr><td class="name-cell"><span class="ico">📦</span>{esc(p.name)}</td>'
+            f'<td class="num">{human_size(p.stat().st_size)}</td>'
+            f'<td class="act"><a class="btn sm primary" href="/datasets/plan?path={quote(rel_of(p))}">Review &amp; Import</a></td></tr>'
             for p in pending
         )
-        pending_html = f"<table>{pending_rows}</table>" if pending_rows else '<p class="muted">None.</p>'
+        pending_card = ""
+        if pending_rows:
+            pending_card = (
+                '<div class="card"><div class="card-head"><h3 class="card-title">Staged Uploads (Awaiting Import Confirmation)</h3></div>'
+                f'<div class="table-wrap"><table class="dense"><tbody>{pending_rows}</tbody></table></div></div>'
+            )
 
         existing = []
         if root.is_dir():
             existing = sorted(d for d in root.iterdir() if d.is_dir() and not d.name.startswith("."))
         inside = root == ROOT or root.is_relative_to(ROOT)
-        existing_rows = "".join(
-            f'<tr><td class="name">'
-            + (f'<a href="/browse/{url_path(rel_of(d))}/">{esc(d.name)}</a>' if inside else esc(d.name))
-            + f'</td><td class="actions"><a href="/datasets/export?name={quote(d.name)}">export</a></td></tr>'
-            for d in existing
+
+        existing_rows = []
+        for d in existing:
+            try:
+                file_count = sum(1 for x in d.iterdir() if x.is_file() and not x.name.startswith("."))
+            except OSError:
+                file_count = 0
+            ds_url = f"/datasets/{quote(d.name)}"
+            browse_link = f'<a href="/browse/{url_path(rel_of(d))}/"><strong>{esc(d.name)}</strong></a>' if inside else f"<strong>{esc(d.name)}</strong>"
+            qsync_btn = ""
+            if primary_remote and inside:
+                qsync_btn = (
+                    f'<button type="button" class="sm" onclick=\'quickSync(this, '
+                    f'{esc(json.dumps({"csrf": csrf, "direction": "push", "local": rel_of(d), "remote": primary_remote}))})\'>'
+                    f'Push &rarr; {esc(primary_remote)}</button>'
+                )
+            existing_rows.append(
+                f'<tr><td class="name-cell"><span class="ico">🗂️</span>{browse_link}</td>'
+                f'<td class="num">{file_count} files</td>'
+                f'<td class="act"><div class="act-row">'
+                f'<a class="btn sm primary" href="/~{ds_url}" target="_top" onclick="return openInAitk({esc(json.dumps(ds_url))}, event)">Open in AI Toolkit ↗</a>'
+                f'{qsync_btn}'
+                + (f'<a class="btn sm" href="/browse/{url_path(rel_of(d))}/">Files</a>' if inside else "")
+                + f'<a class="btn sm" href="/datasets/export?name={quote(d.name)}">Export zip</a>'
+                f'</div></td></tr>'
+            )
+        existing_html = (
+            f'<div class="table-wrap"><table class="dense"><thead><tr><th>Dataset</th><th style="text-align:right">Items</th><th class="act">Actions</th></tr></thead>'
+            f'<tbody>{"".join(existing_rows)}</tbody></table></div>'
+            if existing_rows
+            else '<p class="muted" style="margin:0">No datasets in <code>' + esc(root) + '</code> yet — upload a zip above or pull from a cloud remote.</p>'
         )
-        existing_html = f"<table>{existing_rows}</table>" if existing_rows else '<p class="muted">none</p>'
 
         with JOBS_LOCK:
-            jobs = sorted((j for j in JOBS.values() if j["kind"] == "dataset"), key=lambda j: j["started"], reverse=True)
-        msg = f"<p>{message}</p>" if message else ""
+            ds_jobs = sorted((j for j in JOBS.values() if j["kind"] == "dataset"), key=lambda j: j["started"], reverse=True)
+        jobs_card = ""
+        if ds_jobs:
+            jobs_card = f'<div class="card"><h3 class="card-title" style="margin-bottom:10px">Recent Dataset Imports &amp; Exports</h3>{self.jobs_table(ds_jobs, "Operation", "None yet.")}</div>'
+
+        pull_btn = ""
+        if primary_remote:
+            pull_btn = (
+                f'<button type="button" class="sm" onclick=\'quickSync(this, '
+                f'{esc(json.dumps({"csrf": csrf, "direction": "pull", "local": "ai-toolkit/datasets", "remote": primary_remote}))})\'>'
+                f'⬇ Pull Datasets from {esc(primary_remote)}</button>'
+            )
+
+        msg = f'<div class="banner">{message}</div>' if message else ""
         body = f"""{msg}
-<fieldset><legend>Upload a dataset zip</legend>
-<form method="post" action="/datasets/upload" enctype="multipart/form-data">
-<input type="hidden" name="csrf" value="{csrf}">
-<label>Dataset name <input name="name" placeholder="defaults to the zip name"></label>
-<label>Zip <input type="file" name="file" accept=".zip,application/zip" required></label>
-<button>Upload and analyze</button></form>
-<p class="muted">Nothing is written to the datasets folder until you confirm the preview. Any <code>.zip</code> already in the
-workspace (rclone pull, runpodctl, scp) can be imported from the file browser with <em>import dataset</em>.</p>
-</fieldset>
-<fieldset><legend>Uploaded, not imported yet</legend>{pending_html}</fieldset>
-<fieldset><legend>Imports and exports</legend>{self.jobs_table(jobs, "Job", "None yet.")}</fieldset>
-<fieldset><legend>Datasets in {esc(root)}</legend>{existing_html}</fieldset>"""
-        self.send_html(self.page("Datasets", body, session))
+<div class="card">
+  <div class="card-head">
+    <h3 class="card-title">Upload &amp; Analyze Dataset Zip</h3>
+    <div class="act-row">
+      {pull_btn}
+      <a class="btn sm" href="/~/datasets" target="_top" onclick="return openInAitk('/datasets', event)">All Datasets in AI Toolkit ↗</a>
+    </div>
+  </div>
+  <form method="post" action="/datasets/upload" enctype="multipart/form-data" id="ds-upload-form">
+    <input type="hidden" name="csrf" value="{csrf}">
+    <div class="upload-drop" id="ds-dropzone">
+      <div class="form-grid">
+        <div class="field"><span class="lbl">Archive (<code>.zip</code> — standard, edit pairs, or shared-reference layout)</span>
+          <input type="file" name="file" id="ds-file" accept=".zip,application/zip" required>
+        </div>
+        <div class="field"><span class="lbl">Target dataset name (auto-filled from zip)</span>
+          <input name="name" id="ds-name" placeholder="my_dataset">
+        </div>
+        <div class="field" style="max-width:200px"><span class="lbl">&nbsp;</span>
+          <button class="primary" type="submit" id="ds-submit">Upload &amp; Preview Plan</button>
+        </div>
+      </div>
+      <div id="ds-prog-wrap" style="display:none;margin-top:12px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;font-size:12px">
+          <span id="ds-prog-stage">Uploading…</span>
+          <div style="display:flex;gap:10px;align-items:center">
+            <span class="mono muted" id="ds-prog-stats">0%</span>
+            <button type="button" class="sm danger" id="ds-cancel-btn">Cancel</button>
+          </div>
+        </div>
+        <div class="pbar" style="height:9px"><i id="ds-prog-bar"></i></div>
+      </div>
+    </div>
+  </form>
+  <p class="muted" style="margin:8px 0 0;font-size:12px">Nothing is extracted until you review and confirm the import plan. Zips already in <code>/workspace</code> can also be imported directly from the <a href="/browse/">Files</a> tab.</p>
+</div>
+
+{pending_card}
+
+<div class="card">
+  <div class="card-head">
+    <h3 class="card-title">Datasets in <code>{esc(root)}</code></h3>
+    <span class="muted" style="font-size:12px">{len(existing)} folder(s)</span>
+  </div>
+  {existing_html}
+</div>
+
+{jobs_card}
+
+<script>
+(function(){{
+  const fileIn = document.getElementById('ds-file');
+  const nameIn = document.getElementById('ds-name');
+  const drop = document.getElementById('ds-dropzone');
+  const form = document.getElementById('ds-upload-form');
+  let nameEdited = false;
+
+  nameIn.addEventListener('input', () => {{ nameEdited = nameIn.value.trim().length > 0; }});
+  fileIn.addEventListener('change', () => {{
+    if (fileIn.files && fileIn.files[0] && !nameEdited) {{
+      const stem = fileIn.files[0].name.replace(/\\.zip$/i, '').replace(/[^A-Za-z0-9_\\-]+/g, '_').replace(/^_+|_+$/g, '');
+      if (stem) nameIn.value = stem;
+    }}
+  }});
+
+  ['dragenter','dragover'].forEach(ev => drop.addEventListener(ev, e => {{ e.preventDefault(); drop.classList.add('drag'); }}));
+  ['dragleave','drop'].forEach(ev => drop.addEventListener(ev, e => {{ e.preventDefault(); drop.classList.remove('drag'); }}));
+  drop.addEventListener('drop', e => {{
+    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {{
+      fileIn.files = e.dataTransfer.files;
+      fileIn.dispatchEvent(new Event('change'));
+    }}
+  }});
+
+  function fmtBytes(b) {{
+    const u = ['B','KB','MB','GB']; let i = 0;
+    while (b >= 1024 && i < u.length - 1) {{ b /= 1024; i++; }}
+    return b.toFixed(i ? 1 : 0) + ' ' + u[i];
+  }}
+
+  form.addEventListener('submit', function(ev) {{
+    if (!window.XMLHttpRequest || !fileIn.files || !fileIn.files.length) return;
+    ev.preventDefault();
+    const wrap = document.getElementById('ds-prog-wrap');
+    const bar = document.getElementById('ds-prog-bar');
+    const stage = document.getElementById('ds-prog-stage');
+    const stats = document.getElementById('ds-prog-stats');
+    const submitBtn = document.getElementById('ds-submit');
+    const cancelBtn = document.getElementById('ds-cancel-btn');
+
+    const file = fileIn.files[0];
+    const fd = new FormData(form);
+    const xhr = new XMLHttpRequest();
+    const startedAt = Date.now();
+
+    wrap.style.display = 'block';
+    submitBtn.disabled = true;
+    bar.style.width = '0%';
+    stage.textContent = 'Uploading ' + file.name + '…';
+
+    function reportParent(pct, text, done) {{
+      if (window.self !== window.top) {{
+        try {{
+          window.parent.postMessage({{
+            type: 'hub-upload-progress',
+            filename: file.name,
+            percent: pct,
+            text: text,
+            done: !!done
+          }}, location.origin);
+        }} catch (e) {{}}
+      }}
+    }}
+
+    xhr.upload.onprogress = function(e) {{
+      if (!e.lengthComputable) return;
+      const pct = Math.min(100, Math.round((e.loaded / e.total) * 100));
+      const elapsed = Math.max(0.2, (Date.now() - startedAt) / 1000);
+      const speed = e.loaded / elapsed;
+      const eta = speed > 0 ? Math.max(0, Math.round((e.total - e.loaded) / speed)) : 0;
+      bar.style.width = pct + '%';
+      const detail = pct + '% · ' + fmtBytes(e.loaded) + ' / ' + fmtBytes(e.total) + ' · ' + fmtBytes(speed) + '/s' + (pct < 100 ? ' · ETA ' + eta + 's' : '');
+      stats.textContent = detail;
+      if (pct >= 100) stage.textContent = 'Analyzing zip structure…';
+      reportParent(pct, detail, false);
+    }};
+
+    xhr.onload = function() {{
+      reportParent(100, 'Complete', true);
+      if (xhr.status >= 200 && xhr.status < 300) {{
+        try {{
+          const data = JSON.parse(xhr.responseText);
+          if (data.redirect) {{ location.href = data.redirect; return; }}
+          if (data.error) {{ stage.textContent = 'Error: ' + data.error; submitBtn.disabled = false; return; }}
+        }} catch (e) {{}}
+      }}
+      stage.textContent = 'Upload failed (HTTP ' + xhr.status + ')';
+      submitBtn.disabled = false;
+    }};
+
+    xhr.onerror = function() {{
+      reportParent(0, 'Failed', true);
+      stage.textContent = 'Network error during upload.';
+      submitBtn.disabled = false;
+    }};
+
+    cancelBtn.onclick = function() {{
+      xhr.abort();
+      reportParent(0, 'Cancelled', true);
+      wrap.style.display = 'none';
+      submitBtn.disabled = false;
+    }};
+
+    xhr.open('POST', form.action, true);
+    xhr.setRequestHeader('Accept', 'application/json');
+    xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+    xhr.send(fd);
+  }});
+}})();
+</script>
+"""
+        self.send_html(self.page("Datasets", body, session, active_nav="datasets", embed=embed))
 
     def dataset_upload(self, session: str):
         match = re.search(r'boundary="?([^";]+)"?', self.headers.get("Content-Type", ""))
@@ -1135,9 +2455,13 @@ workspace (rclone pull, runpodctl, scp) can be imported from the file browser wi
         except ValueError:
             length = -1
         if not match or length < 0:
+            if self.wants_json():
+                return self.send_json({"error": "expected multipart upload with Content-Length"}, 400)
             return self.send_error(400, "expected a multipart upload with Content-Length")
         UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
         if length > shutil.disk_usage(UPLOAD_DIR).free:
+            if self.wants_json():
+                return self.send_json({"error": "Not enough free disk space on /workspace"}, 507)
             return self.send_error(507, "not enough disk space for this upload")
 
         token = secrets.token_hex(4)
@@ -1147,19 +2471,28 @@ workspace (rclone pull, runpodctl, scp) can be imported from the file browser wi
         except ValueError as exc:
             partial.unlink(missing_ok=True)
             self.close_connection = True
+            if self.wants_json():
+                return self.send_json({"error": str(exc)}, 400)
             return self.send_error(400, str(exc))
         if not hmac.compare_digest(fields.get("csrf", ""), csrf_for(session)):
             partial.unlink(missing_ok=True)
+            if self.wants_json():
+                return self.send_json({"error": "bad csrf token"}, 403)
             return self.send_error(403, "bad csrf token")
         if not filename or not filename.lower().endswith(".zip") or not partial.exists():
             partial.unlink(missing_ok=True)
+            if self.wants_json():
+                return self.send_json({"error": "Please select a .zip archive."}, 400)
             return self.datasets_page(session, '<span class="err">Choose a .zip file.</span>')
 
         stem = datasets.sanitize_stem(Path(filename.replace("\\", "/")).stem)
         final = UPLOAD_DIR / f"{token}-{stem}.zip"
         partial.rename(final)
         name = fields.get("name", "").strip() or stem
-        self.redirect(f"/datasets/plan?path={quote(rel_of(final))}&name={quote(name)}")
+        plan_loc = f"/datasets/plan?path={quote(rel_of(final))}&name={quote(name)}"
+        if self.wants_json():
+            return self.send_json({"ok": True, "redirect": with_base(plan_loc)})
+        self.redirect(plan_loc)
 
     def dataset_options(self, params: dict[str, str]) -> dict:
         rel = params.get("path", "")
@@ -1201,7 +2534,7 @@ workspace (rclone pull, runpodctl, scp) can be imported from the file browser wi
             root=root,
         )
 
-    def dataset_plan_page(self, session: str, params: dict[str, str], message: str = ""):
+    def dataset_plan_page(self, session: str, params: dict[str, str], message: str = "", embed: bool = False):
         options = self.dataset_options(params)
         error = self.options_error(options)
         if error:
@@ -1211,7 +2544,7 @@ workspace (rclone pull, runpodctl, scp) can be imported from the file browser wi
             return self.send_error(404, "zip not found in the workspace")
         root = datasets.datasets_root()
         plan = self.analyze_dataset(options, source, root)
-        self.send_html(self.page("Import dataset", self.render_plan(session, options, source, root, plan, message), session))
+        self.send_html(self.page("Import Dataset", self.render_plan(session, options, source, root, plan, message), session, active_nav="datasets", embed=embed))
 
     def render_plan(self, session: str, options: dict, source: Path, root: Path, plan: datasets.Plan, message: str) -> str:
         def checked(key):
@@ -1235,14 +2568,14 @@ workspace (rclone pull, runpodctl, scp) can be imported from the file browser wi
         )
 
         folder_rows = "".join(
-            f'<tr><td class="name">{esc(root / folder)}</td><td>{len(entries)} file(s)</td>'
-            f'<td class="muted">{"exists, merging" if (root / folder).exists() else "new"}</td></tr>'
+            f'<tr><td class="name-cell"><code>{esc(root / folder)}</code></td><td class="num">{len(entries)} files</td>'
+            f'<td class="date">{"exists (merging)" if (root / folder).exists() else "new folder"}</td></tr>'
             for folder, entries in plan.folders.items()
         )
         sample_rows = "".join(
-            f'<tr><td>{esc(s["stem"])}</td><td class="name">{esc(s["target"])}</td>'
-            f'<td class="name">{"<br>".join(esc(c) for c in s["controls"]) or "-"}</td>'
-            f'<td class="name muted">{esc(s["caption"]) or "-"}</td></tr>'
+            f'<tr><td class="mono">{esc(s["stem"])}</td><td class="name-cell">{esc(s["target"])}</td>'
+            f'<td class="name-cell">{"<br>".join(esc(c) for c in s["controls"]) or "—"}</td>'
+            f'<td class="name-cell muted">{esc(s["caption"]) or "—"}</td></tr>'
             for s in plan.samples
         )
         notes = "".join(f"<li>{esc(n)}</li>" for n in plan.notes)
@@ -1252,56 +2585,79 @@ workspace (rclone pull, runpodctl, scp) can be imported from the file browser wi
         caption_hint = ""
         if not plan.errors and plan.alt_caption_variant:
             caption_hint = (
-                f" Caption Extension <code>txt</code> trains on the {esc(plan.caption_variant)} captions, "
-                f"<code>{esc(plan.alt_caption_variant)}.txt</code> on the {esc(plan.alt_caption_variant)} ones."
+                f" Caption Extension <code>txt</code> trains on {esc(plan.caption_variant)} captions, "
+                f"<code>{esc(plan.alt_caption_variant)}.txt</code> trains on {esc(plan.alt_caption_variant)} captions."
             )
         if not plan.errors and plan.mode == "edit":
             controls = ", ".join(plan.control_folders)
             usage = (
-                f"<p>In the job: <strong>Target Dataset</strong> = <code>{esc(plan.name)}</code>, "
+                f"<p>In AI Toolkit job setup: <strong>Target Dataset</strong> = <code>{esc(plan.name)}</code>, "
                 f"<strong>Control Dataset{'s 1-' + str(len(plan.control_folders)) if len(plan.control_folders) > 1 else ''}</strong> = "
                 f"<code>{esc(controls)}</code>"
-                + (f", mask_path = <code>{esc(root / plan.mask_folder)}</code> (YAML)" if plan.mask_folder else "")
+                + (f", mask_path = <code>{esc(root / plan.mask_folder)}</code>" if plan.mask_folder else "")
                 + f".{caption_hint}</p>"
             )
         elif not plan.errors:
-            usage = f"<p>In the job: <strong>Target Dataset</strong> = <code>{esc(plan.name)}</code>.{caption_hint}</p>"
+            usage = f"<p>In AI Toolkit job setup: <strong>Target Dataset</strong> = <code>{esc(plan.name)}</code>.{caption_hint}</p>"
 
         disabled = " disabled" if plan.errors else ""
-        msg = f"<p>{message}</p>" if message else ""
-        return f"""{msg}<p><a href="/datasets">&larr; Datasets</a></p>
-<h3>Import {esc(source.name)}</h3>
-<fieldset><legend>Options</legend>
-<form method="get" action="/datasets/plan">
-<input type="hidden" name="path" value="{esc(options["path"])}">
-<label>Dataset name <input name="name" value="{esc(options["name"])}"></label>
-<label>Type <select name="mode">
-<option value="auto"{selected("auto")}>auto-detect</option>
-<option value="standard"{selected("standard")}>standard (images/videos/audio + captions)</option>
-<option value="edit"{selected("edit")}>edit (target + control images)</option></select></label>
-<label><code>&lt;stem&gt;.txt</code> caption <select name="captions">
-<option value="auto"{selected("auto", "captions")}>auto (edit captions for edit datasets, plain otherwise)</option>
-<option value="plain"{selected("plain", "captions")}>plain (&lt;stem&gt;.txt)</option>
-<option value="edit"{selected("edit", "captions")}>edit (&lt;stem&gt;_edit.txt, instructions)</option></select></label>
-<label><input type="checkbox" name="swap" value="1"{checked("swap")}> swap target and control</label>
-<label><input type="checkbox" name="keep_unpaired" value="1"{checked("keep_unpaired")}> keep targets that have no control</label>
-<label><input type="checkbox" name="merge" value="1"{checked("merge")}> merge into existing dataset folders</label>
-<button>Re-analyze</button></form></fieldset>
+        msg = f'<div class="banner err-b">{message}</div>' if message else ""
+        return f"""{msg}
+<div class="toolbar">
+  <a class="btn sm" href="/datasets">&larr; Datasets</a>
+  <strong style="color:#fff">Import Plan: {esc(source.name)}</strong>
+  <span class="badge">{esc(plan.mode)}</span>
+  <span class="muted" style="font-size:12px">{human_size(plan.total_bytes)} to extract</span>
+</div>
 
-<fieldset><legend>Plan</legend>
-<p>Type: <strong>{esc(plan.mode)}</strong> &middot; detected from: {esc(plan.layout)} &middot; {human_size(plan.total_bytes)} to extract</p>
-{f'<ul>{errors}</ul>' if errors else ''}
-<table><tr><th>Destination</th><th>Contents</th><th></th></tr>{folder_rows}</table>
-<ul>{notes}</ul>
-{usage}
-<form method="post" action="/datasets/import">
-<input type="hidden" name="csrf" value="{csrf_for(session)}">{hidden}
-<button{disabled}>Import</button></form>
-</fieldset>
+<div class="card">
+  <h3 class="card-title" style="margin-bottom:10px">Import Options</h3>
+  <form method="get" action="/datasets/plan">
+    <input type="hidden" name="path" value="{esc(options["path"])}">
+    <div class="form-grid">
+      <div class="field"><span class="lbl">Dataset name</span><input name="name" value="{esc(options["name"])}"></div>
+      <div class="field"><span class="lbl">Dataset type</span>
+        <select name="mode">
+          <option value="auto"{selected("auto")}>auto-detect</option>
+          <option value="standard"{selected("standard")}>standard (targets + captions)</option>
+          <option value="edit"{selected("edit")}>edit (targets + stem-paired controls)</option>
+        </select>
+      </div>
+      <div class="field"><span class="lbl">Primary <code>&lt;stem&gt;.txt</code> caption</span>
+        <select name="captions">
+          <option value="auto"{selected("auto", "captions")}>auto (edit instructions for edit, plain otherwise)</option>
+          <option value="plain"{selected("plain", "captions")}>plain captions (&lt;stem&gt;.txt)</option>
+          <option value="edit"{selected("edit", "captions")}>edit instructions (&lt;stem&gt;_edit.txt)</option>
+        </select>
+      </div>
+    </div>
+    <div style="margin:10px 0">
+      <label class="inline"><input type="checkbox" name="swap" value="1"{checked("swap")}> Swap target &amp; control</label>
+      <label class="inline"><input type="checkbox" name="keep_unpaired" value="1"{checked("keep_unpaired")}> Keep unpaired targets</label>
+      <label class="inline"><input type="checkbox" name="merge" value="1"{checked("merge")}> Merge into existing folders</label>
+    </div>
+    <button type="submit">Re-analyze Archive</button>
+  </form>
+</div>
 
-<fieldset><legend>Sample items</legend>
-<table><tr><th>Name</th><th>Target</th><th>Control</th><th>Caption</th></tr>{sample_rows}</table>
-</fieldset>"""
+<div class="card">
+  <div class="card-head">
+    <h3 class="card-title">Extraction Summary ({esc(plan.layout)})</h3>
+    <form method="post" action="/datasets/import" style="margin:0">
+      <input type="hidden" name="csrf" value="{csrf_for(session)}">{hidden}
+      <button class="primary" type="submit"{disabled}>Confirm &amp; Import Dataset</button>
+    </form>
+  </div>
+  {f'<ul>{errors}</ul>' if errors else ''}
+  <div class="table-wrap"><table class="dense"><thead><tr><th>Destination Folder</th><th style="text-align:right">Files</th><th>State</th></tr></thead><tbody>{folder_rows}</tbody></table></div>
+  {f'<ul style="margin:10px 0 0;padding-left:18px">{notes}</ul>' if notes else ''}
+  {usage}
+</div>
+
+<div class="card">
+  <h3 class="card-title" style="margin-bottom:10px">Sample Pairing Preview</h3>
+  <div class="table-wrap"><table class="dense"><thead><tr><th>Stem</th><th>Target</th><th>Control(s)</th><th>Caption</th></tr></thead><tbody>{sample_rows}</tbody></table></div>
+</div>"""
 
     def dataset_import(self, form: dict[str, str], session: str):
         options = self.dataset_options(form)
@@ -1314,8 +2670,8 @@ workspace (rclone pull, runpodctl, scp) can be imported from the file browser wi
         root = datasets.datasets_root()
         plan = self.analyze_dataset(options, source, root)
         if plan.errors:
-            body = self.render_plan(session, options, source, root, plan, '<span class="err">Fix the errors below first.</span>')
-            return self.send_html(self.page("Import dataset", body, session), 409)
+            body = self.render_plan(session, options, source, root, plan, "Fix the errors below before importing.")
+            return self.send_html(self.page("Import Dataset", body, session, active_nav="datasets"), 409)
 
         def work(ctx):
             ctx.log(f"importing {source.name} as {plan.mode} dataset '{plan.name}' into {root}")
@@ -1327,7 +2683,12 @@ workspace (rclone pull, runpodctl, scp) can be imported from the file browser wi
                 ctx.log(f"removed uploaded {source.name}")
             ctx.log("done")
 
-        job_id = start_job("dataset", f"import {source.name} -> {plan.name} ({plan.mode})", work)
+        job_id = start_job(
+            "dataset",
+            f"import {source.name} -> {plan.name} ({plan.mode})",
+            work,
+            meta={"result_dataset": plan.name},
+        )
         self.redirect(f"/jobs/{job_id}")
 
     # ---------------------------------------------------------------- dataset export
@@ -1348,7 +2709,7 @@ workspace (rclone pull, runpodctl, scp) can be imported from the file browser wi
             parts.append(("mask", options["mask"]))
         return "&".join(f"{k}={quote(v)}" for k, v in parts)
 
-    def dataset_export_page(self, session: str, params: dict[str, list[str]], message: str = ""):
+    def dataset_export_page(self, session: str, params: dict[str, list[str]], message: str = "", embed: bool = False):
         root = datasets.datasets_root()
         options = self.export_options(params, root)
         names = dataset_export.list_datasets(root)
@@ -1361,10 +2722,10 @@ workspace (rclone pull, runpodctl, scp) can be imported from the file browser wi
         ordered = options["controls"] + [n for n in companion_controls if n not in options["controls"]]
         ordered += [n for n in others if n not in ordered]
         control_boxes = "".join(
-            f'<label><input type="checkbox" name="control" value="{esc(n)}"'
+            f'<label class="inline"><input type="checkbox" name="control" value="{esc(n)}"'
             f'{" checked" if n in options["controls"] else ""}> {esc(n)}</label>'
             for n in ordered
-        ) or '<p class="muted">No other dataset folders.</p>'
+        ) or '<p class="muted" style="margin:0">No companion dataset folders found.</p>'
         mask_options = '<option value="">none</option>' + "".join(
             f'<option value="{esc(n)}"{" selected" if n == options["mask"] else ""}>{esc(n)}</option>' for n in others
         )
@@ -1373,45 +2734,77 @@ workspace (rclone pull, runpodctl, scp) can be imported from the file browser wi
         if options["mask"]:
             hidden += f'<input type="hidden" name="mask" value="{esc(options["mask"])}">'
 
-        remotes = list_remotes()
-        remote_options = "".join(f'<option value="{esc(r)}">{esc(r)}</option>' for r in remotes)
+        rem_details = remotes.remote_details()
+        has_remotes = bool(rem_details)
+        ws_checked = "" if has_remotes else " checked"
+        rem_checked = " checked" if has_remotes else ""
+        default_rpath = remotes.remote_subpath(rem_details[0]["name"], "ai-toolkit/datasets") if has_remotes else "ai-toolkit/datasets"
+        remote_options = "".join(f'<option value="{esc(r["name"])}">{esc(r["name"])} ({esc(r["type"])})</option>' for r in rem_details)
+        rem_json = json.dumps(rem_details)
+
         remote_html = (
-            f'<label><input type="radio" name="dest" value="remote"> cloud remote '
-            f'<select name="remote">{remote_options}</select></label>'
-            f'<label>Remote folder <input name="remote_path" size="50" value="ai-toolkit/datasets"></label>'
-            if remotes
-            else '<p class="muted">No rclone remotes configured. Add Google Drive, Dropbox, S3 or SFTP on <a href="/remotes">Remotes</a> to export there.</p>'
+            f'<div style="margin-top:8px;padding:10px;border:1px solid var(--border);border-radius:8px;background:#111117">'
+            f'<label class="inline"><input type="radio" name="dest" value="remote"{rem_checked}> Upload directly to cloud remote</label>'
+            f'<div class="form-grid" style="margin-top:8px">'
+            f'<div class="field"><span class="lbl">Remote</span><select name="remote" id="exp-remote">{remote_options}</select></div>'
+            f'<div class="field"><span class="lbl">Remote folder</span><input name="remote_path" id="exp-rpath" value="{esc(default_rpath)}"></div>'
+            f'</div></div>'
+            f'<script>(function(){{const R={rem_json};const s=document.getElementById("exp-remote"),p=document.getElementById("exp-rpath");let m=false;p.addEventListener("input",()=>m=true);s.addEventListener("change",()=>{{if(m)return;const rec=R.find(x=>x.name===s.value);const b=rec?(rec.default_dir||""):"ai-toolkit";p.value=b?(b.endsWith("/datasets")?b:b+"/datasets"):"datasets";}});}})();</script>'
+            if has_remotes
+            else '<p class="muted" style="margin:8px 0 0">No cloud remotes configured yet — <a href="/sync?remotes=1">configure a remote</a> to export straight to Google Drive, Dropbox, R2, or S3.</p>'
         )
         notes = "".join(f"<li>{esc(n)}</li>" for n in plan.notes)
         errors = "".join(f'<li class="err">{esc(e)}</li>' for e in plan.errors)
         disabled = " disabled" if plan.errors else ""
         download = (
-            f'<a href="/datasets/export.zip?{self.export_query(options)}">Download zip</a>' if not plan.errors else ""
+            f'<a class="btn" href="/datasets/export.zip?{self.export_query(options)}">⬇ Direct Browser Download (.zip)</a>'
+            if not plan.errors
+            else ""
         )
-        msg = f"<p>{message}</p>" if message else ""
-        body = f"""{msg}<p><a href="/datasets">&larr; Datasets</a></p>
-<h3>Export {esc(options["name"])}</h3>
-<fieldset><legend>Folders</legend>
-<form method="get" action="/datasets/export">
-<input type="hidden" name="name" value="{esc(options["name"])}"><input type="hidden" name="configured" value="1">
-<p>Control folders, in slot order (auto-selected: {esc(", ".join(companion_controls) or "none")}):</p>
-{control_boxes}
-<label>Mask folder <select name="mask">{mask_options}</select></label>
-<p class="muted">Auto-selected mask: {esc(companion_mask or "none")}</p>
-<button>Re-check</button></form></fieldset>
+        ds_url = f"/datasets/{quote(options['name'])}"
+        msg = f'<div class="banner">{message}</div>' if message else ""
+        body = f"""{msg}
+<div class="toolbar">
+  <a class="btn sm" href="/datasets">&larr; Datasets</a>
+  <strong style="color:#fff">Export Dataset: {esc(options["name"])}</strong>
+  <div class="spacer"></div>
+  <a class="btn sm primary" href="/~{ds_url}" target="_top" onclick="return openInAitk({esc(json.dumps(ds_url))}, event)">Open in AI Toolkit ↗</a>
+</div>
 
-<fieldset><legend>Zip contents</legend>
-{f'<ul>{errors}</ul>' if errors else ''}
-<p>{len(plan.entries)} file(s), {human_size(plan.total_bytes)}, flat layout: targets + <code>&lt;stem&gt;.txt</code> + <code>&lt;stem&gt;_edit.txt</code>{" + shared reference" if plan.shared else ""}.</p>
-<ul>{notes}</ul>
-<p class="actions">{download}</p>
-<form method="post" action="/datasets/export">
-<input type="hidden" name="csrf" value="{csrf}">{hidden}
-<label><input type="radio" name="dest" value="workspace" checked> save to <code>{esc(ROOT / "exports")}</code></label>
-{remote_html}
-<button{disabled}>Export</button></form>
-</fieldset>"""
-        self.send_html(self.page(f"Export {options['name']}", body, session))
+<div class="card">
+  <h3 class="card-title" style="margin-bottom:8px">Companion Control &amp; Mask Folders</h3>
+  <form method="get" action="/datasets/export">
+    <input type="hidden" name="name" value="{esc(options["name"])}"><input type="hidden" name="configured" value="1">
+    <p class="muted" style="margin:0 0 8px">Control slots in order (auto-detected: {esc(", ".join(companion_controls) or "none")}):</p>
+    <div style="margin-bottom:10px">{control_boxes}</div>
+    <div class="form-grid" style="max-width:420px">
+      <div class="field"><span class="lbl">Mask folder (auto: {esc(companion_mask or "none")})</span><select name="mask">{mask_options}</select></div>
+      <div class="field"><span class="lbl">&nbsp;</span><button type="submit">Update Archive Plan</button></div>
+    </div>
+  </form>
+</div>
+
+<div class="card">
+  <div class="card-head">
+    <h3 class="card-title">Portable Archive Destination</h3>
+    <span class="muted">{len(plan.entries)} files · {human_size(plan.total_bytes)}</span>
+  </div>
+  {f'<ul>{errors}</ul>' if errors else ''}
+  <p class="muted" style="margin:0 0 8px">Round-trip layout: targets + <code>&lt;stem&gt;.txt</code> + <code>&lt;stem&gt;_edit.txt</code>{" + deduplicated shared reference" if plan.shared else ""}.</p>
+  {f'<ul style="margin:0 0 12px;padding-left:18px">{notes}</ul>' if notes else ''}
+  <form method="post" action="/datasets/export">
+    <input type="hidden" name="csrf" value="{csrf}">{hidden}
+    <div style="padding:10px;border:1px solid var(--border);border-radius:8px;background:#111117">
+      <label class="inline"><input type="radio" name="dest" value="workspace"{ws_checked}> Save to pod volume (<code>{esc(ROOT / "exports" / (options["name"] + ".zip"))}</code>)</label>
+    </div>
+    {remote_html}
+    <div class="act-row" style="justify-content:flex-start;margin-top:12px">
+      <button class="primary" type="submit"{disabled}>Start Background Export</button>
+      {download}
+    </div>
+  </form>
+</div>"""
+        self.send_html(self.page(f"Export {options['name']}", body, session, active_nav="datasets", embed=embed))
 
     def dataset_export_download(self, params: dict[str, list[str]]):
         root = datasets.datasets_root()
@@ -1478,7 +2871,11 @@ workspace (rclone pull, runpodctl, scp) can be imported from the file browser wi
                 tmp = tmp_dir / f"{secrets.token_hex(4)}-{name}.zip"
                 try:
                     dataset_export.write_zip(plan, tmp, ctx.cancelled, ctx.log)
-                    ctx.run(["rclone", "copyto", str(tmp), target, "--stats", "10s", "--stats-one-line", "--stats-log-level", "NOTICE"])
+                    ctx.run(
+                        [remotes.rclone_bin(), "copyto", str(tmp), target]
+                        + remotes.transfer_flags(remote)
+                        + ["--stats", "2s", "--stats-one-line", "--stats-log-level", "NOTICE"]
+                    )
                 finally:
                     tmp.unlink(missing_ok=True)
                 ctx.log(f"uploaded {target}")
@@ -1494,18 +2891,18 @@ def main():
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     server.daemon_threads = True
     bar = "=" * 64
-    lines = [bar, f" Workspace Hub on {HOST}:{PORT}{BASE_PATH or ''}, serving {ROOT}"]
+    lines = [bar, f" {BRAND} on {HOST}:{PORT}{BASE_PATH or ''}, serving {ROOT}", f" rclone binary: {remotes.rclone_bin()}"]
     if PASSWORD_GENERATED:
-        lines.append(f" Password (dashboard, AI Toolkit, hub): {PASSWORD}")
+        lines.append(f" Password (AI-Toolkit Workspace & AI Toolkit): {PASSWORD}")
         lines.append(" (generated for this container; set ACCESS_PASSWORD to choose one)")
     else:
         lines.append(" Password: from ACCESS_PASSWORD")
     dashboard = pod.proxy_url(pod.DASHBOARD_PORT)
     if dashboard:
-        lines.append(f" Dashboard: {dashboard}")
+        lines.append(f" Workspace URL: {dashboard}")
     ssh = pod.ssh_target()
     if ssh:
-        lines.append(f" SSH: ssh root@{ssh[0]} -p {ssh[1]}")
+        lines.append(f" SSH: ssh -l root -p {ssh[1]} {ssh[0]}")
     lines.append(bar)
     print("\n".join(lines), flush=True)
     server.serve_forever()

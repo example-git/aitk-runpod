@@ -331,24 +331,40 @@ def cmd_link_workspace():
     db_src.symlink_to(db_dst)
 
     run(["npx", "prisma", "db", "push", "--skip-generate"], cwd=AITK_DIR / "ui", env=manager_env())
-    hf_token = clean_env_val("HF_TOKEN")
-    if hf_token and db_dst.is_file():
+    if db_dst.is_file():
         try:
             conn = sqlite3.connect(str(db_dst), timeout=5)
             try:
-                cur = conn.execute("SELECT value FROM Settings WHERE key = 'HF_TOKEN'").fetchone()
-                if not cur or not (cur[0] or "").strip():
-                    conn.execute(
-                        "INSERT INTO Settings (key, value) VALUES ('HF_TOKEN', ?) "
-                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                        (hf_token,),
-                    )
-                    conn.commit()
-                    log("seeded HF_TOKEN into AI Toolkit settings")
+                folder_defaults = {
+                    "TRAINING_FOLDER": (str(base / "output"), str(AITK_DIR / "output")),
+                    "DATASETS_FOLDER": (str(base / "datasets"), str(AITK_DIR / "datasets")),
+                    "MODELS_PATH": (str(base / "models"), str(AITK_DIR / "models")),
+                    "DATA_ROOT": (str(base / "data"), str(AITK_DIR / "data")),
+                }
+                for key, (ws_path, legacy_path) in folder_defaults.items():
+                    row = conn.execute("SELECT value FROM Settings WHERE key = ?", (key,)).fetchone()
+                    cur_val = (row[0] or "").strip() if row else ""
+                    if not cur_val or cur_val == legacy_path:
+                        conn.execute(
+                            "INSERT INTO Settings (key, value) VALUES (?, ?) "
+                            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            (key, ws_path),
+                        )
+                hf_token = clean_env_val("HF_TOKEN")
+                if hf_token:
+                    cur = conn.execute("SELECT value FROM Settings WHERE key = 'HF_TOKEN'").fetchone()
+                    if not cur or not (cur[0] or "").strip():
+                        conn.execute(
+                            "INSERT INTO Settings (key, value) VALUES ('HF_TOKEN', ?) "
+                            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            (hf_token,),
+                        )
+                        log("seeded HF_TOKEN into AI Toolkit settings")
+                conn.commit()
             finally:
                 conn.close()
         except sqlite3.Error as exc:
-            log(f"note: could not seed HF_TOKEN into db: {exc}")
+            log(f"note: could not seed settings into db: {exc}")
     log(f"persistent data at {base}")
 
 
