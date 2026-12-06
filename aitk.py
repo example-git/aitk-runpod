@@ -318,15 +318,28 @@ def cmd_launch():
     os.execve(npm, [npm, "run", "start"], env)
 
 
-def cmd_boot_and_launch():
-    """First-start update + workspace relink + UI launch (run as a supervised service)."""
-    boot_marker = Path("/run/aitk-booted")
-    if not boot_marker.exists():
-        cmd_update()
-        cmd_link_workspace()
-        boot_marker.write_text("1\n")
+BOOT_MARKER = Path("/run/aitk-booted")
+
+
+def cmd_boot_init():
+    """One-shot first-start git diff/pull + workspace relink, then trigger aitk via supervisorctl."""
+    if not BOOT_MARKER.exists():
+        try:
+            cmd_update()
+        finally:
+            cmd_link_workspace()
+        BOOT_MARKER.write_text("1\n")
     else:
         cmd_link_workspace()
+    subprocess.run(["supervisorctl", "-c", "/etc/supervisor/supervisord.conf", "start", "aitk"], check=False)
+
+
+def cmd_wait_and_launch():
+    import time
+
+    while not BOOT_MARKER.exists():
+        time.sleep(1)
+    cmd_link_workspace()
     cmd_launch()
 
 
@@ -336,7 +349,8 @@ COMMANDS = {
     "update": cmd_update,
     "link-workspace": cmd_link_workspace,
     "launch": cmd_launch,
-    "boot-and-launch": cmd_boot_and_launch,
+    "boot-init": cmd_boot_init,
+    "wait-and-launch": cmd_wait_and_launch,
 }
 
 
