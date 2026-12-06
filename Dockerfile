@@ -7,7 +7,6 @@ FROM nvidia/cuda:13.0.3-runtime-ubuntu24.04
 ENV DEBIAN_FRONTEND=noninteractive \
     TORCH_CUDA_ARCH_LIST="8.0 8.6 8.9 9.0 10.0 12.0" \
     HF_HOME=/workspace/.cache/huggingface \
-    UV_LINK_MODE=copy \
     AITK_DIR=/app/ai-toolkit \
     WORKSPACE=/workspace
 
@@ -70,11 +69,11 @@ RUN --mount=type=secret,id=aitk_git_token \
     python3 /opt/aitk/aitk.py fetch
 
 # The checkout's own manager installs the venv (torch, requirements, accelerators),
-# ffmpeg and UI deps; cache mounts keep rebuilds on the build host fast.
-RUN --mount=type=cache,target=/root/.cache/uv \
-    --mount=type=cache,target=/root/.cache/pip \
-    --mount=type=cache,target=/root/.npm \
-    python3 /opt/aitk/aitk.py install
+# ffmpeg and UI deps. Use UV_NO_CACHE + PIP_NO_CACHE_DIR + npm cache clean so wheels
+# are extracted once instead of duplicating 10+ GB on the build runner disk.
+RUN UV_NO_CACHE=1 PIP_NO_CACHE_DIR=1 npm_config_cache=/tmp/npm-cache \
+    python3 /opt/aitk/aitk.py install && \
+    rm -rf /tmp/npm-cache /root/.cache/uv /root/.cache/pip /root/.npm
 
 COPY hub.py dataset_import.py dataset_export.py remotes.py pod.py /opt/hub/
 COPY nginx/aitk.conf /etc/nginx/conf.d/aitk.conf

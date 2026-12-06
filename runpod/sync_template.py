@@ -20,6 +20,21 @@ from pathlib import Path
 
 API = "https://api.runpod.io/v2"
 CONFIG = Path(__file__).resolve().parent / "template.json"
+ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
+
+
+def load_dotenv(path: Path):
+    if not path.is_file():
+        return
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip().removeprefix("export ").strip()
+        v = v.strip().strip("'\"")
+        if k and k not in os.environ:
+            os.environ[k] = v
 
 
 def request(method: str, path: str, key: str, body: dict | None = None, query: dict | None = None):
@@ -44,12 +59,26 @@ def version_key(version: str) -> tuple[int, ...]:
     return tuple(int(p) for p in version.split("."))
 
 
-def cuda_versions(key: str, minimum: str) -> list[str]:
-    catalog = request("GET", "/catalog/gpus", key, query={
-        "include": "AVAILABILITY",
-        "product": "POD",
-        "minCudaVersion": minimum,
-    })
+def cuda_versions(key: str, minimum: str) -> list[str] | None:
+    url = API + "/catalog/gpus?" + urllib.parse.urlencode(
+        {"include": "AVAILABILITY", "product": "POD", "minCudaVersion": minimum}
+    )
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            catalog = json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 403:
+            print("note: API key lacks catalog:read; omitting allowedCudaVersions filter on template")
+            return None
+        detail = exc.read().decode("utf-8", errors="replace")
+        sys.exit(f"GET /catalog/gpus failed: HTTP {exc.code}: {detail}")
     found = set()
     for gpu in catalog.get("gpus", []):
         for entry in gpu.get("cudaVersions") or []:
@@ -92,7 +121,8 @@ def main():
         body["name"] = args.name
     minimum = config.get("minCudaVersion")
 
-    key = os.environ.get("RUNPOD_API_KEY", "").strip()
+    load_dotenv(ENV_FILE)
+    key = (os.environ.get("RUNPOD_API_KEY") or os.environ.get("RUNPOD_KEY") or "").strip()
     if args.dry_run:
         if minimum:
             body["allowedCudaVersions"] = f"<every RunPod pod CUDA version >= {minimum}>"
@@ -102,8 +132,10 @@ def main():
         sys.exit("RUNPOD_API_KEY is not set.")
 
     if minimum:
-        body["allowedCudaVersions"] = cuda_versions(key, minimum)
-        print(f"allowedCudaVersions: {', '.join(body['allowedCudaVersions'])}")
+        versions = cuda_versions(key, minimum)
+        if versions:
+            body["allowedCudaVersions"] = versions
+            print(f"allowedCudaVersions: {', '.join(versions)}")
 
     existing = find_template(key, body["name"])
     if existing:
