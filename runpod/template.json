@@ -1,7 +1,6 @@
 {
   "templateId": "29cihlfj2f",
   "minCudaVersion": "13.0",
-  "registryAuthName": "ghcr.io",
   "readmeFile": "TEMPLATE_README.md",
   "portLabels": [
     {
@@ -17,7 +16,7 @@
     "name": "AI Toolkit LoRA Trainer and Cloud Sync Hub CUDA 13",
     "image": "ghcr.io/example-git/aitk-runpod:latest",
     "category": "NVIDIA",
-    "public": false,
+    "public": true,
     "serverless": false,
     "disk": 80,
     "mounts": {

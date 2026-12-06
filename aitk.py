@@ -33,6 +33,7 @@ DEFAULT_REPO = "https://github.com/ostris/ai-toolkit.git"
 DEFAULT_REF = "main"
 AITK_DIR = Path(os.environ.get("AITK_DIR", "/app/ai-toolkit"))
 WORKSPACE = Path(os.environ.get("WORKSPACE", "/workspace"))
+ENV_JSON_FILE = WORKSPACE / ".config" / "aitk-workspace" / "env.json"
 SOURCE_FILE = Path("/opt/aitk/source.json")
 TOKEN_SECRET = Path("/run/secrets/aitk_git_token")
 PERSISTED_DIRS = ["output", "datasets", "data", "models", "config"]
@@ -368,7 +369,24 @@ def cmd_link_workspace():
     log(f"persistent data at {base}")
 
 
+def load_persisted_env_overrides():
+    if not ENV_JSON_FILE.is_file():
+        return
+    try:
+        data = json.loads(ENV_JSON_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict):
+        return
+    for k, v in data.items():
+        if isinstance(k, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k) and isinstance(v, str):
+            os.environ[k] = v
+    if os.environ.get("HF_TOKEN") and not os.environ.get("HUGGING_FACE_HUB_TOKEN"):
+        os.environ["HUGGING_FACE_HUB_TOKEN"] = os.environ["HF_TOKEN"]
+
+
 def cmd_launch():
+    load_persisted_env_overrides()
     env = manager_env()
     for secret_var in ("AITK_GIT_TOKEN", "AITK_GIT_USER", "RUNPOD_API_KEY", "ACCESS_PASSWORD", "ACCESS_PASSWORD_GENERATED"):
         env.pop(secret_var, None)
@@ -384,6 +402,7 @@ BOOT_MARKER = Path("/run/aitk-booted")
 
 def cmd_boot_init():
     """One-shot first-start git diff/pull + workspace relink, then trigger aitk via supervisorctl."""
+    load_persisted_env_overrides()
     if not BOOT_MARKER.exists():
         try:
             cmd_update()

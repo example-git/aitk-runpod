@@ -41,10 +41,19 @@ class ExportPlan:
     total_bytes: int = 0
 
 
+SKIP_EXPORT_DIRS = frozenset({
+    "_controls", "_latent_cache", "_t_e_cache", "_text_embedding_cache", "_clip_vision_cache", "__pycache__",
+})
+
+
 def list_datasets(root: Path) -> list[str]:
     if not root.is_dir():
         return []
-    return sorted(d.name for d in root.iterdir() if d.is_dir() and not d.name.startswith("."))
+    try:
+        with os.scandir(root) as it:
+            return sorted(de.name for de in it if not de.name.startswith(".") and de.is_dir(follow_symlinks=True))
+    except OSError:
+        return []
 
 
 def _natural(name: str):
@@ -60,22 +69,48 @@ def companions(root: Path, name: str) -> tuple[list[str], str | None]:
     return controls, mask
 
 
-def _media(folder: Path) -> list[Path]:
-    found = []
+def _scan_tree_files(folder: Path) -> tuple[list[Path], set[Path]]:
+    """Walk `folder` once using scandir d_type; returns (sorted media paths, set of all regular file paths)."""
+    media: list[Path] = []
+    all_files: set[Path] = set()
     for dirpath, dirnames, filenames in os.walk(folder):
-        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d != "_controls")
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in SKIP_EXPORT_DIRS)
+        cur = Path(dirpath)
         for f in sorted(filenames):
-            if not f.startswith(".") and f.lower().endswith(MEDIA_EXT):
-                found.append(Path(dirpath) / f)
-    return found
+            if f.startswith("."):
+                continue
+            p = cur / f
+            all_files.add(p)
+            if f.lower().endswith(MEDIA_EXT):
+                media.append(p)
+    return media, all_files
 
 
-def _find_by_stem(folder: Path, stem: str, exts) -> Path | None:
-    for ext in exts:
-        candidate = folder / (stem + ext)
-        if candidate.is_file():
-            return candidate
-    return None
+def _index_flat_by_stem(folder: Path, exts: tuple[str, ...]) -> dict[str, Path]:
+    """Single `scandir()` pass over a flat control/mask folder instead of N*len(exts) `stat()` calls."""
+    idx: dict[str, Path] = {}
+    if not folder.is_dir():
+        return idx
+    ext_rank = {e: i for i, e in enumerate(exts)}
+    best_rank: dict[str, int] = {}
+    try:
+        with os.scandir(folder) as it:
+            for de in it:
+                if de.name.startswith(".") or not de.is_file(follow_symlinks=True):
+                    continue
+                dot = de.name.rfind(".")
+                if dot <= 0:
+                    continue
+                stem, ext = de.name[:dot], de.name[dot:].lower()
+                if ext not in ext_rank:
+                    continue
+                rk = ext_rank[ext]
+                if stem not in best_rank or rk < best_rank[stem]:
+                    best_rank[stem] = rk
+                    idx[stem] = Path(de.path)
+    except OSError:
+        pass
+    return idx
 
 
 def _same_file(paths: list[Path]) -> bool:
@@ -96,23 +131,24 @@ def _same_file(paths: list[Path]) -> bool:
     return True
 
 
-def _captions(target: Path) -> dict[str, Path]:
+def _captions(target: Path, existing_files: set[Path] | None = None) -> dict[str, Path]:
     base = target.with_suffix("")
     txt, plain, edit = Path(f"{base}.txt"), Path(f"{base}.plain.txt"), Path(f"{base}.edit.txt")
+    has = (lambda p: p in existing_files) if existing_files is not None else (lambda p: p.is_file())
     out = {}
-    if plain.is_file():
+    if has(plain):
         out["plain"] = plain
-        if txt.is_file():
+        if has(txt):
             out["edit"] = txt
     else:
-        if txt.is_file():
+        if has(txt):
             out["plain"] = txt
-        if edit.is_file():
+        if has(edit):
             out["edit"] = edit
     return out
 
 
-def plan_export(root: Path, name: str, control_names: list[str], mask_name: str | None) -> ExportPlan:
+def plan_export(root: Path, name: str, control_names: list[str], mask_name: str | None, compute_bytes: bool = True) -> ExportPlan:
     plan = ExportPlan(name)
     available = set(list_datasets(root))
     for folder in [name] + control_names + ([mask_name] if mask_name else []):
@@ -121,7 +157,7 @@ def plan_export(root: Path, name: str, control_names: list[str], mask_name: str 
     if plan.errors:
         return plan
     target_dir = root / name
-    targets = _media(target_dir)
+    targets, target_files = _scan_tree_files(target_dir)
     if not targets:
         plan.errors.append(f"No media found in {target_dir}.")
         return plan
@@ -147,17 +183,18 @@ def plan_export(root: Path, name: str, control_names: list[str], mask_name: str 
     caption_counts = {"plain": 0, "edit": 0}
     for t, stem in stems:
         plan.entries.append((stem + t.suffix.lower(), t, None))
-        for variant, path in _captions(t).items():
+        for variant, path in _captions(t, target_files).items():
             plan.entries.append((f"{stem}.txt" if variant == "plain" else f"{stem}_edit.txt", path, None))
             caption_counts[variant] += 1
-    for variant, path in _captions(target_dir / "default.png").items():
+    for variant, path in _captions(target_dir / "default.png", target_files).items():
         plan.entries.append(("default.txt" if variant == "plain" else "default_edit.txt", path, None))
     plan.notes.insert(0, f"{len(stems)} target(s); {caption_counts['plain']} plain caption(s) as <stem>.txt, "
                          f"{caption_counts['edit']} edit caption(s) as <stem>_edit.txt.")
 
     slots: list[list[Path | None]] = []
     for folder in control_names:
-        slots.append([_find_by_stem(root / folder, t.stem, CONTROL_EXT) for t, _ in stems])
+        ctrl_idx = _index_flat_by_stem(root / folder, CONTROL_EXT)
+        slots.append([ctrl_idx.get(t.stem) for t, _ in stems])
     shared_slots = [all(p is not None for p in slot) and _same_file(slot) for slot in slots]
     multi = len(slots) > 1
     target_stems = {s.lower() for _t, s in stems}
@@ -182,9 +219,10 @@ def plan_export(root: Path, name: str, control_names: list[str], mask_name: str 
                 plan.notes.append(f"{missing} target(s) have no control in {control_names[i - 1]}.")
         plan.notes.append(f"Controls exported per target under {', '.join('control_%d/' % i for i in range(1, len(slots) + 1)) if multi else 'control/'}.")
     if mask_name:
+        mask_idx = _index_flat_by_stem(root / mask_name, IMAGE_EXT)
         missing = 0
         for t, stem in stems:
-            path = _find_by_stem(root / mask_name, t.stem, IMAGE_EXT)
+            path = mask_idx.get(t.stem)
             if path is None:
                 missing += 1
                 continue
@@ -192,7 +230,8 @@ def plan_export(root: Path, name: str, control_names: list[str], mask_name: str 
         if missing:
             plan.notes.append(f"{missing} target(s) have no mask in {mask_name}.")
 
-    plan.total_bytes = sum(p.stat().st_size for _a, p, _t in plan.entries if p is not None)
+    if compute_bytes:
+        plan.total_bytes = sum(p.stat().st_size for _a, p, _t in plan.entries if p is not None)
     return plan
 
 

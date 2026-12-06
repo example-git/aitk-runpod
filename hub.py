@@ -11,6 +11,7 @@ Environment:
   RCLONE_CONFIG             rclone config path (rclone's own variable)
 """
 
+import contextlib
 import hashlib
 import hmac
 import html
@@ -20,6 +21,7 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -43,10 +45,21 @@ BLANK_PRESETS = {"", "none", "null", "unset", "<unset>", "<optional>", "<none>"}
 UNRESOLVED_SECRET_RE = re.compile(r"^\$?\{\{\s*(?:RUNPOD_SECRET_)?[A-Za-z0-9_.\-]+\s*\}\}$")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 RCLONE_PCT_RE = re.compile(r",\s*(\d{1,3})%\s*,")
-EXTRACT_PCT_RE = re.compile(r"extracted\s+(\d+)\s*/\s*(\d+)", re.IGNORECASE)
+EXTRACT_PCT_RE = re.compile(r"(?:extracted|zipped|archived)\s+(\d+)\s*/\s*(\d+)", re.IGNORECASE)
+STEP_SAMPLE_RE = re.compile(r"__0*(\d+)_(\d+)\.(?:jpg|jpeg|png|webp|mp4|webm|gif)$", re.IGNORECASE)
+CKPT_STEP_RE = re.compile(r"_0*(\d+)\.(?:safetensors|ckpt|pt)$", re.IGNORECASE)
+SPEED_SEC_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(?:s|sec|secs)/it", re.IGNORECASE)
+SPEED_ITS_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*it/s", re.IGNORECASE)
 SUPERVISOR_SERVICES = ("aitk", "hub", "nginx", "sshd", "aitk-init")
 SUPERVISOR_LOG_DIR = Path("/var/log/supervisor")
 SUPERVISOR_CONF = "/etc/supervisor/supervisord.conf"
+CACHE_DIR_NAMES = frozenset({
+    ".thumbs", ".tmp", "_latent_cache", "_t_e_cache",
+    "_text_embedding_cache", "_clip_vision_cache", "_controls", "__pycache__",
+})
+EDITABLE_TEXT_EXTS = frozenset({
+    ".txt", ".caption", ".md", ".yaml", ".yml", ".json", ".jsonl", ".toml", ".cfg", ".ini", ".csv", ".log", ".sh",
+})
 
 
 def _clean_password() -> str:
@@ -63,12 +76,29 @@ BASE_PATH = os.environ.get("HUB_BASE_PATH", "").rstrip("/")
 PASSWORD = _clean_password() or secrets.token_urlsafe(18)
 PASSWORD_GENERATED = os.environ.get("ACCESS_PASSWORD_GENERATED") == "1" or not _clean_password()
 JOB_LOG_DIR = Path("/tmp/hub-jobs")
+SESSION_STORE = Path("/run/hub-sessions.json")
 UPLOAD_DIR = ROOT / ".uploads"
+ENV_CONFIG_DIR = ROOT / ".config" / "aitk-workspace"
+ENV_JSON_FILE = ENV_CONFIG_DIR / "env.json"
+ENV_SH_FILE = ENV_CONFIG_DIR / "env.sh"
+
+ENV_KNOWN_FIELDS = (
+    ("HF_TOKEN", "Hugging Face Token", True, "hf_..."),
+    ("CIVITAI_API_TOKEN", "Civitai API Token", True, ""),
+    ("WANDB_API_KEY", "Weights & Biases API Key", True, ""),
+    ("ACCESS_PASSWORD", "Workspace Access Password", True, ""),
+    ("AITK_UPDATE", "Auto-update AI Toolkit on boot (1 or 0)", False, "1"),
+    ("AITK_REPO", "AI Toolkit Git Repo URL", False, "https://github.com/ostris/ai-toolkit.git"),
+    ("AITK_REF", "AI Toolkit Git Branch / Commit", False, "main"),
+    ("AITK_GIT_TOKEN", "Git Token (private fork)", True, ""),
+)
+ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+ENV_PROTECTED_KEYS = frozenset({"PATH", "HOME", "PWD", "HUB_ROOT", "HUB_HOST", "HUB_PORT", "HUB_BASE_PATH", "WORKSPACE"})
 
 SESSION_TTL = 7 * 24 * 3600
 CHUNK = 1024 * 1024
 MAX_FORM_BYTES = 1024 * 1024
-CSRF_KEY = secrets.token_bytes(32)
+CSRF_KEY = hashlib.sha256(b"aitk-csrf:" + PASSWORD.encode()).digest()
 REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]*$")
 
 SESSIONS: dict[str, float] = {}
@@ -76,10 +106,36 @@ SESSIONS_LOCK = threading.Lock()
 JOBS: dict[str, dict] = {}
 JOBS_LOCK = threading.Lock()
 
+
+def _load_sessions():
+    if not SESSION_STORE.is_file():
+        return
+    try:
+        raw = json.loads(SESSION_STORE.read_text())
+        now = time.time()
+        for tok, exp in raw.items():
+            if isinstance(tok, str) and isinstance(exp, (int, float)) and exp > now:
+                SESSIONS[tok] = float(exp)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def _save_sessions():
+    try:
+        tmp = SESSION_STORE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(SESSIONS))
+        tmp.chmod(0o600)
+        tmp.replace(SESSION_STORE)
+    except OSError:
+        pass
+
+
+_load_sessions()
+
 CSS = """
 :root{
-  --bg:#0d0d11;--panel:#15151b;--panel-2:#1c1c24;--border:#282833;--border-hi:#3a3a4a;
-  --text:#e6e6ed;--muted:#8d8d9e;--accent:#5b9dff;--accent-bg:rgba(91,157,255,.14);
+  --bg:#0a0a0a;--panel:#141414;--panel-2:#1e1e1e;--border:#262626;--border-hi:#3a3a3a;
+  --text:#ededed;--muted:#9a9a9a;--accent:#60a5fa;--accent-bg:rgba(96,165,250,.14);
   --ok:#4ade80;--ok-bg:rgba(74,222,128,.12);--err:#f87171;--err-bg:rgba(248,113,113,.12);
   --warn:#fbbf24;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
 }
@@ -89,13 +145,13 @@ a{color:var(--accent);text-decoration:none}
 a:hover{text-decoration:underline}
 code,pre,.mono{font-family:var(--mono);font-size:12.5px}
 code{background:var(--panel-2);padding:1px 5px;border-radius:4px;border:1px solid var(--border)}
-header.standalone-hdr{display:flex;gap:14px;align-items:center;height:40px;padding:0 16px;background:#131318;border-bottom:1px solid var(--border);position:sticky;top:0;z-index:20}
+header.standalone-hdr{display:flex;gap:14px;align-items:center;height:40px;padding:0 16px;background:#070707;border-bottom:1px solid var(--border);position:sticky;top:0;z-index:20}
 html.in-iframe header.standalone-hdr{display:none!important}
 header.standalone-hdr .brand{font-weight:600;color:#fff;margin-right:8px;letter-spacing:-.01em}
 header.standalone-hdr nav{display:flex;gap:4px;margin:0 auto}
 header.standalone-hdr nav a{color:var(--muted);padding:4px 10px;border-radius:6px;font-weight:500;font-size:12.5px;text-decoration:none}
 header.standalone-hdr nav a:hover{color:var(--text);background:var(--panel-2)}
-header.standalone-hdr nav a.active{color:#fff;background:var(--accent-bg);box-shadow:inset 0 0 0 1px rgba(91,157,255,.35)}
+header.standalone-hdr nav a.active{color:#fff;background:#262626;box-shadow:inset 0 0 0 1px #404040}
 header.standalone-hdr form{margin:0}
 main.wrap{max-width:1260px;margin:0 auto;padding:16px 20px 40px}
 .toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:8px 12px;background:var(--panel);border:1px solid var(--border);border-radius:8px;margin-bottom:12px}
@@ -107,7 +163,7 @@ main.wrap{max-width:1260px;margin:0 auto;padding:16px 20px 40px}
 .pills{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
 .pill{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:500;background:var(--panel-2);color:var(--muted);border:1px solid var(--border);text-decoration:none;cursor:pointer;transition:border-color .12s,color .12s,background .12s}
 .pill:hover{color:var(--text);border-color:var(--border-hi);text-decoration:none}
-.pill.active,.pill.accent{color:var(--accent);background:var(--accent-bg);border-color:rgba(91,157,255,.35)}
+.pill.active,.pill.accent{color:#fff;background:#262626;border-color:#444}
 .card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:14px 16px;margin-bottom:14px}
 .card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
 .card-title{margin:0;font-size:13.5px;font-weight:600;color:#fff;display:flex;align-items:center;gap:8px}
@@ -118,11 +174,11 @@ main.wrap{max-width:1260px;margin:0 auto;padding:16px 20px 40px}
 .banner{padding:9px 12px;border-radius:8px;margin-bottom:12px;border:1px solid var(--border);background:var(--panel-2);font-size:13px;display:flex;align-items:center;justify-content:space-between;gap:10px}
 .banner.ok-b{background:var(--ok-bg);border-color:rgba(74,222,128,.3);color:#bbf7d0}
 .banner.err-b{background:var(--err-bg);border-color:rgba(248,113,113,.3);color:#fecaca}
-input:not([type=checkbox]):not([type=radio]),select,textarea{background:#0f0f14;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 9px;font:inherit;outline:none;transition:border-color .12s}
-input:not([type=checkbox]):not([type=radio]):focus,select:focus,textarea:focus{border-color:var(--accent);box-shadow:0 0 0 2px rgba(91,157,255,.18)}
+input:not([type=checkbox]):not([type=radio]),select,textarea{background:#0e0e0e;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 9px;font:inherit;outline:none;transition:border-color .12s}
+input:not([type=checkbox]):not([type=radio]):focus,select:focus,textarea:focus{border-color:#525252;box-shadow:0 0 0 2px rgba(255,255,255,.08)}
 input[type=file]{padding:5px;background:var(--panel-2)}
 button,.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;background:var(--panel-2);color:var(--text);border:1px solid var(--border-hi);border-radius:6px;padding:5px 11px;font:500 12.5px/1.3 inherit;cursor:pointer;text-decoration:none;white-space:nowrap;transition:background .12s,border-color .12s}
-button:hover,.btn:hover{background:#252530;border-color:#4b4b60;text-decoration:none}
+button:hover,.btn:hover{background:#292929;border-color:#4d4d4d;text-decoration:none}
 button.primary,.btn.primary{background:#2563eb;border-color:#3b82f6;color:#fff}
 button.primary:hover,.btn.primary:hover{background:#1d4ed8}
 button.danger,.btn.danger{color:#fca5a5;border-color:rgba(248,113,113,.4);background:rgba(248,113,113,.08)}
@@ -136,10 +192,10 @@ button:disabled{opacity:.45;cursor:not-allowed}
 label.inline{display:inline-flex;align-items:center;gap:6px;margin-right:12px;cursor:pointer;font-size:12.5px}
 .table-wrap{border:1px solid var(--border);border-radius:8px;overflow:hidden;background:var(--panel)}
 table.dense{border-collapse:collapse;width:100%;font-size:13px}
-table.dense th{background:#121218;color:var(--muted);font-weight:500;font-size:11.5px;text-transform:uppercase;letter-spacing:.03em;padding:6px 10px;border-bottom:1px solid var(--border);text-align:left;white-space:nowrap}
-table.dense td{padding:5px 10px;border-bottom:1px solid #1e1e27;vertical-align:middle;white-space:nowrap}
+table.dense th{background:#111111;color:var(--muted);font-weight:500;font-size:11.5px;text-transform:uppercase;letter-spacing:.03em;padding:6px 10px;border-bottom:1px solid var(--border);text-align:left;white-space:nowrap}
+table.dense td{padding:5px 10px;border-bottom:1px solid #1f1f1f;vertical-align:middle;white-space:nowrap}
 table.dense tr:last-child td{border-bottom:none}
-table.dense tbody tr:hover td{background:#1a1a23}
+table.dense tbody tr:hover td{background:#1b1b1b}
 table.dense td.name-cell{width:auto;max-width:540px;overflow:hidden;text-overflow:ellipsis}
 table.dense td.num{font-family:var(--mono);font-size:12px;color:var(--muted);text-align:right;width:95px}
 table.dense td.date{font-family:var(--mono);font-size:12px;color:var(--muted);width:135px}
@@ -150,49 +206,59 @@ table.dense td.act{text-align:right;width:1%;white-space:nowrap}
 .badge.running{color:#93c5fd;background:rgba(59,130,246,.14);border-color:rgba(59,130,246,.35)}
 .badge.done,.badge.RUNNING{color:#86efac;background:var(--ok-bg);border-color:rgba(74,222,128,.3)}
 .badge.failed,.badge.err,.badge.FATAL,.badge.EXITED{color:#fca5a5;background:var(--err-bg);border-color:rgba(248,113,113,.3)}
-.pbar{height:7px;background:#0b0b10;border:1px solid var(--border);border-radius:999px;overflow:hidden;min-width:120px}
+.pbar{height:7px;background:#0a0a0a;border:1px solid var(--border);border-radius:999px;overflow:hidden;min-width:120px}
 .pbar > i{display:block;height:100%;background:linear-gradient(90deg,#3b82f6,#60a5fa);width:0%;transition:width .25s ease}
-pre.logbox{background:#09090d;border:1px solid var(--border);border-radius:8px;padding:10px 12px;overflow:auto;max-height:55vh;white-space:pre-wrap;word-break:break-word;margin:8px 0 0;color:#d4d4dc;line-height:1.4}
-.term-card{background:#09090d;border:1px solid var(--border);border-radius:10px;overflow:hidden}
-.term-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:7px 12px;background:#121218;border-bottom:1px solid var(--border)}
+pre.logbox{background:#080808;border:1px solid var(--border);border-radius:8px;padding:10px 12px;overflow:auto;max-height:55vh;white-space:pre-wrap;word-break:break-word;margin:8px 0 0;color:#d4d4d4;line-height:1.4}
+.term-card{background:#080808;border:1px solid var(--border);border-radius:10px;overflow:hidden}
+.term-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:7px 12px;background:#111111;border-bottom:1px solid var(--border)}
 .term-tabs{display:flex;flex-wrap:wrap;gap:4px}
 .term-tab{padding:3px 9px;border-radius:5px;font:500 12px/1.3 var(--mono);color:var(--muted);background:transparent;border:1px solid transparent;cursor:pointer}
 .term-tab:hover{color:var(--text);background:var(--panel-2)}
-.term-tab.active{color:#fff;background:var(--accent-bg);border-color:rgba(91,157,255,.35)}
-.term-out{margin:0;padding:10px 12px;height:360px;overflow:auto;font:12px/1.45 var(--mono);color:#d4d4d8;white-space:pre-wrap;word-break:break-word;background:#07070a}
-.modal-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.68);backdrop-filter:blur(2px);display:none;align-items:center;justify-content:center;z-index:100;padding:16px}
+.term-tab.active{color:#fff;background:#262626;border-color:#444}
+.term-out{margin:0;padding:10px 12px;height:360px;overflow:auto;font:12px/1.45 var(--mono);color:#d4d4d4;white-space:pre-wrap;word-break:break-word;background:#070707}
+.modal-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.72);backdrop-filter:blur(2px);display:none;align-items:center;justify-content:center;z-index:100;padding:16px}
 .modal-backdrop.open{display:flex}
-.modal-box{background:var(--panel);border:1px solid var(--border-hi);border-radius:12px;width:min(760px,100%);max-height:88vh;display:flex;flex-direction:column;box-shadow:0 24px 64px rgba(0,0,0,.65)}
+.modal-box{background:var(--panel);border:1px solid var(--border-hi);border-radius:12px;width:min(760px,100%);max-height:88vh;display:flex;flex-direction:column;box-shadow:0 24px 64px rgba(0,0,0,.75)}
 .modal-hdr{display:flex;align-items:center;justify-content:space-between;padding:12px 16px;border-bottom:1px solid var(--border)}
 .modal-hdr h3{margin:0;font-size:14.5px;color:#fff}
 .modal-body{padding:14px 16px;overflow:auto}
 .provider-tabs{display:flex;flex-wrap:wrap;gap:5px;margin:10px 0 12px;border-bottom:1px solid var(--border);padding-bottom:8px}
 .provider-pane{display:none}
 .provider-pane.active{display:block}
-.upload-drop{border:1.5px dashed var(--border-hi);border-radius:8px;padding:12px 14px;background:#111117;transition:border-color .15s,background .15s}
+.upload-drop{border:1.5px dashed var(--border-hi);border-radius:8px;padding:12px 14px;background:#101010;transition:border-color .15s,background .15s}
 .upload-drop.drag{border-color:var(--accent);background:var(--accent-bg)}
+.sample-strip{display:grid;grid-template-columns:repeat(auto-fill,minmax(132px,1fr));gap:8px;margin-top:8px}
+.sample-tile{background:#0f0f0f;border:1px solid var(--border);border-radius:8px;overflow:hidden;cursor:pointer;transition:border-color .14s,transform .12s}
+.sample-tile:hover{border-color:#525252;transform:translateY(-1px)}
+.sample-tile img{display:block;width:100%;aspect-ratio:1/1;object-fit:cover;background:#080808}
+.sample-tile .cap{padding:4px 7px;font:11px/1.3 var(--mono);color:var(--muted);display:flex;justify-content:space-between;gap:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.run-card{background:var(--panel);border:1px solid var(--border);border-radius:11px;padding:14px 16px;margin-bottom:14px}
+.run-card.active-run{border-color:rgba(74,222,128,.4);box-shadow:0 0 0 1px rgba(74,222,128,.12)}
+.stat-chips{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+.stat-chips .stat-chip,.stat-chip{padding:3px 8px;border-radius:6px;background:#101010;border:1px solid var(--border);font:11.5px/1.3 var(--mono);color:var(--text)}
+.stat-chip span.k{color:var(--muted);margin-right:4px}
 """
 
 LOGIN_CSS = """
 *{box-sizing:border-box}
-html,body{height:100%;margin:0;font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,system-ui,sans-serif;color:#e6e6ed;background:radial-gradient(circle at 50% 0%,#1b2438 0%,#0d0d11 58%);-webkit-font-smoothing:antialiased}
+html,body{height:100%;margin:0;font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,system-ui,sans-serif;color:#ededed;background:radial-gradient(circle at 50% 0%,#1c1c1c 0%,#0a0a0a 60%);-webkit-font-smoothing:antialiased}
 body{display:grid;place-items:center;padding:20px}
-.login-card{width:min(390px,100%);background:#15151c;border:1px solid #2b2b38;border-radius:14px;padding:28px 26px 24px;box-shadow:0 24px 60px rgba(0,0,0,.55)}
+.login-card{width:min(390px,100%);background:#141414;border:1px solid #282828;border-radius:14px;padding:28px 26px 24px;box-shadow:0 24px 60px rgba(0,0,0,.65)}
 .brand-row{display:flex;align-items:center;gap:10px;margin-bottom:6px}
-.brand-dot{width:10px;height:10px;border-radius:50%;background:#5b9dff;box-shadow:0 0 12px #5b9dff}
+.brand-dot{width:10px;height:10px;border-radius:50%;background:#d4d4d4;box-shadow:0 0 10px rgba(255,255,255,.25)}
 h1{margin:0;font-size:18px;font-weight:650;color:#fff;letter-spacing:-.01em}
-.sub{margin:0 0 18px;color:#8d8d9e;font-size:12.5px}
-.meta-pill{display:inline-block;margin-bottom:14px;padding:3px 9px;border-radius:999px;font-size:11.5px;color:#9eb8e8;background:rgba(91,157,255,.12);border:1px solid rgba(91,157,255,.25)}
+.sub{margin:0 0 18px;color:#9a9a9a;font-size:12.5px}
+.meta-pill{display:inline-block;margin-bottom:14px;padding:3px 9px;border-radius:999px;font-size:11.5px;color:#d4d4d4;background:#1f1f1f;border:1px solid #303030}
 .err-box{background:rgba(248,113,113,.12);border:1px solid rgba(248,113,113,.35);color:#fecaca;padding:8px 11px;border-radius:8px;font-size:12.5px;margin-bottom:14px}
-label{display:block;font-size:12px;font-weight:500;color:#a0a0b2;margin-bottom:6px}
+label{display:block;font-size:12px;font-weight:500;color:#a8a8a8;margin-bottom:6px}
 .pw-wrap{position:relative;display:flex;align-items:center;margin-bottom:14px}
-.pw-wrap input{width:100%;background:#0c0c11;color:#fff;border:1px solid #2e2e3d;border-radius:8px;padding:10px 62px 10px 12px;font:14px inherit;outline:none;transition:border-color .15s}
-.pw-wrap input:focus{border-color:#5b9dff;box-shadow:0 0 0 3px rgba(91,157,255,.18)}
-.pw-toggle{position:absolute;right:6px;background:transparent;border:none;color:#8d8d9e;font-size:11.5px;padding:4px 8px;cursor:pointer;border-radius:5px}
-.pw-toggle:hover{color:#fff;background:#1f1f29}
+.pw-wrap input{width:100%;background:#0c0c0c;color:#fff;border:1px solid #2e2e2e;border-radius:8px;padding:10px 62px 10px 12px;font:14px inherit;outline:none;transition:border-color .15s}
+.pw-wrap input:focus{border-color:#525252;box-shadow:0 0 0 3px rgba(255,255,255,.08)}
+.pw-toggle{position:absolute;right:6px;background:transparent;border:none;color:#9a9a9a;font-size:11.5px;padding:4px 8px;cursor:pointer;border-radius:5px}
+.pw-toggle:hover{color:#fff;background:#222222}
 button.submit{width:100%;background:#2563eb;border:1px solid #3b82f6;color:#fff;font:600 13.5px/1.2 inherit;padding:10px 14px;border-radius:8px;cursor:pointer;transition:background .15s}
 button.submit:hover{background:#1d4ed8}
-.foot{margin:14px 0 0;text-align:center;color:#737384;font-size:11.5px}
+.foot{margin:14px 0 0;text-align:center;color:#737373;font-size:11.5px}
 """
 
 COMMON_JS = """
@@ -246,6 +312,32 @@ COMMON_JS = """
       }
     } catch (err) {
       alert('Quick sync error: ' + err);
+    }
+    if (btn) { btn.textContent = orig; btn.disabled = false; }
+    return null;
+  };
+  window.hubPost = async function(btn, endpoint, payload) {
+    const orig = btn ? btn.textContent : '';
+    if (btn) { btn.disabled = true; btn.textContent = 'Working…'; }
+    try {
+      const body = new URLSearchParams(payload);
+      const r = await fetch((window.HUB_BASE || '') + endpoint, {
+        method: 'POST',
+        headers: { 'Accept': 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+        credentials: 'same-origin'
+      });
+      const data = await r.json();
+      if (!r.ok || data.error) {
+        alert(data.error || ('Request failed (' + r.status + ')'));
+      } else {
+        if (data.job) window.notifyJobStarted(data.job);
+        if (btn) { btn.textContent = 'Started ✓'; setTimeout(() => { btn.textContent = orig; btn.disabled = false; }, 1400); }
+        if (typeof window.refreshJobsNow === 'function') window.refreshJobsNow();
+        return data;
+      }
+    } catch (err) {
+      alert('Error: ' + err);
     }
     if (btn) { btn.textContent = orig; btn.disabled = false; }
     return null;
@@ -316,7 +408,7 @@ def safe_next(value: str) -> str:
 def gpu_status() -> list[dict]:
     try:
         out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+            ["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
              "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=10,
         )
@@ -325,10 +417,350 @@ def gpu_status() -> list[dict]:
     gpus = []
     for line in out.stdout.strip().splitlines():
         parts = [p.strip() for p in line.split(",")]
-        if len(parts) == 5:
-            name, util, used, total, temp = parts
-            gpus.append({"name": name, "util": util, "mem_used": used, "mem_total": total, "temp": temp})
+        if len(parts) >= 5:
+            name, util, used, total, temp = parts[:5]
+            power_raw = parts[5] if len(parts) >= 6 else ""
+            try:
+                power_w = str(int(round(float(power_raw))))
+            except ValueError:
+                power_w = ""
+            gpus.append({"name": name, "util": util, "mem_used": used, "mem_total": total, "temp": temp, "power": power_w})
     return gpus
+
+
+def aitk_db_path() -> Path:
+    ws_db = ROOT / "ai-toolkit" / "aitk_db.db"
+    if ws_db.exists():
+        return ws_db
+    return Path(os.environ.get("AITK_DIR", "/app/ai-toolkit")) / "aitk_db.db"
+
+
+def training_root() -> Path:
+    db = aitk_db_path()
+    if db.exists():
+        try:
+            with contextlib.closing(sqlite3.connect(f"file:{db.resolve()}?mode=ro", uri=True, timeout=3)) as conn:
+                row = conn.execute("SELECT value FROM Settings WHERE key = 'TRAINING_FOLDER'").fetchone()
+            if row and row[0] and row[0].strip():
+                return Path(row[0].strip()).resolve()
+        except sqlite3.Error:
+            pass
+    return (ROOT / "ai-toolkit" / "output").resolve()
+
+
+def _format_eta(seconds: float) -> str:
+    if seconds <= 0 or seconds > 365 * 86400:
+        return ""
+    secs = int(round(seconds))
+    if secs < 60:
+        return f"{secs}s"
+    mins, s = divmod(secs, 60)
+    if mins < 60:
+        return f"{mins}m {s:02d}s" if mins < 10 else f"{mins}m"
+    hrs, m = divmod(mins, 60)
+    return f"{hrs}h {m:02d}m"
+
+
+def _parse_sec_per_iter(speed_str: str) -> float | None:
+    if not speed_str:
+        return None
+    m = SPEED_SEC_RE.search(speed_str)
+    if m:
+        val = float(m.group(1))
+        return val if val > 0 else None
+    m2 = SPEED_ITS_RE.search(speed_str)
+    if m2:
+        val = float(m2.group(1))
+        return (1.0 / val) if val > 0 else None
+    return None
+
+
+def _latest_loss_for_run(run_dir: Path) -> tuple[float | None, float | None, float | None]:
+    loss_db = run_dir / "loss_log.db"
+    if not loss_db.is_file():
+        return None, None, None
+    loss_val, lr_val, min_wall = None, None, None
+    try:
+        with contextlib.closing(sqlite3.connect(f"file:{loss_db.resolve()}?mode=ro", uri=True, timeout=2)) as conn:
+            row = conn.execute(
+                "SELECT value_real FROM metrics WHERE key IN ('loss/loss', 'loss') ORDER BY step DESC LIMIT 1"
+            ).fetchone()
+            if row and row[0] is not None:
+                loss_val = float(row[0])
+            lr_row = conn.execute(
+                "SELECT value_real FROM metrics WHERE key = 'learning_rate' ORDER BY step DESC LIMIT 1"
+            ).fetchone()
+            if lr_row and lr_row[0] is not None:
+                lr_val = float(lr_row[0])
+            st_row = conn.execute("SELECT MIN(wall_time) FROM steps").fetchone()
+            if st_row and st_row[0] is not None:
+                min_wall = float(st_row[0])
+    except sqlite3.Error:
+        pass
+    return loss_val, lr_val, min_wall
+
+
+def aitk_jobs_summary(include_loss: bool = False) -> list[dict]:
+    """Read AI Toolkit's SQLite Job table in read-only mode so the shell & Runs tab track live training."""
+    db = aitk_db_path()
+    if not db.exists():
+        return []
+    out_root = training_root()
+    results: list[dict] = []
+    now_sec = time.time()
+    try:
+        with contextlib.closing(sqlite3.connect(f"file:{db.resolve()}?mode=ro", uri=True, timeout=3)) as conn:
+            rows = conn.execute(
+                "SELECT id, name, status, step, total_steps, info, speed_string, job_config, created_at, updated_at "
+                "FROM Job ORDER BY CASE WHEN status IN ('running','queued','stopping') THEN 0 ELSE 1 END, updated_at DESC LIMIT 30"
+            ).fetchall()
+    except sqlite3.Error:
+        return []
+
+    for jid, name, status, step, total_steps, info_txt, speed_str, cfg_raw, created_raw, _updated in rows:
+        step_n = int(step or 0)
+        tot_n = int(total_steps) if total_steps else 0
+        trigger = ""
+        save_every = 0
+        sample_every = 0
+        datasets_used: list[str] = []
+        if cfg_raw:
+            try:
+                cfg = json.loads(cfg_raw)
+                proc = ((cfg.get("config") or {}).get("process") or [{}])[0]
+                if not tot_n:
+                    tot_n = int((proc.get("train") or {}).get("steps") or 0)
+                trigger = str(proc.get("trigger_word") or "")
+                save_every = int((proc.get("save") or {}).get("save_every") or 0)
+                sample_every = int((proc.get("sample") or {}).get("sample_every") or 0)
+                for ds in (proc.get("datasets") or []):
+                    fp = str(ds.get("folder_path") or "").strip()
+                    if fp:
+                        datasets_used.append(Path(fp).name)
+            except (ValueError, TypeError, KeyError, IndexError):
+                pass
+        pct = min(100, int(round(step_n * 100 / tot_n))) if tot_n > 0 else None
+        sec_it = _parse_sec_per_iter(speed_str or "")
+        eta_sec = int(round((tot_n - step_n) * sec_it)) if (sec_it and tot_n > step_n and status == "running") else None
+        eta_str = _format_eta(eta_sec) if eta_sec else ""
+        created_sec = None
+        if isinstance(created_raw, (int, float)) and created_raw > 0:
+            created_sec = float(created_raw) / 1000.0 if created_raw > 1e11 else float(created_raw)
+        rec = {
+            "id": jid,
+            "name": name,
+            "status": status,
+            "step": step_n,
+            "total_steps": tot_n,
+            "percent": pct,
+            "info": info_txt or "",
+            "speed": speed_str or "",
+            "eta": eta_str,
+            "eta_sec": eta_sec,
+            "trigger_word": trigger,
+            "save_every": save_every,
+            "sample_every": sample_every,
+            "datasets": datasets_used,
+        }
+        if include_loss or status in ("running", "stopping"):
+            loss_v, lr_v, min_wall = _latest_loss_for_run(out_root / name)
+            rec["loss"] = loss_v
+            rec["lr"] = lr_v
+            start_ts = created_sec or min_wall
+            if min_wall and (not created_sec or min_wall < created_sec):
+                start_ts = min_wall
+            if start_ts and status in ("running", "stopping") and now_sec >= start_ts:
+                rec["started_at"] = round(start_ts, 1)
+                rec["elapsed_sec"] = int(now_sec - start_ts)
+        results.append(rec)
+    return results
+
+
+def scan_workspace_breakdown() -> list[dict]:
+    """Compute on-demand byte & file counts for top-level workspace/ai-toolkit folders (`du -sb` avoids Python stat loops over FUSE)."""
+    targets = [
+        ("ai-toolkit/models", ROOT / "ai-toolkit" / "models"),
+        ("ai-toolkit/output", ROOT / "ai-toolkit" / "output"),
+        ("ai-toolkit/datasets", ROOT / "ai-toolkit" / "datasets"),
+        ("ai-toolkit/data", ROOT / "ai-toolkit" / "data"),
+        ("ai-toolkit/config", ROOT / "ai-toolkit" / "config"),
+        (".cache/huggingface", ROOT / ".cache" / "huggingface"),
+        ("exports", ROOT / "exports"),
+    ]
+    existing = [(lbl, p) for lbl, p in targets if p.exists()]
+    if not existing:
+        return []
+    bytes_by_path: dict[str, int] = {}
+    try:
+        out = subprocess.run(
+            ["du", "-sb"] + [str(p) for _, p in existing],
+            capture_output=True, text=True, timeout=20,
+        )
+        for line in out.stdout.splitlines():
+            parts = line.split("\t", 1)
+            if len(parts) == 2 and parts[0].strip().isdigit():
+                bytes_by_path[parts[1].strip()] = int(parts[0].strip())
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+    rows = []
+    for label, path in existing:
+        total_b = bytes_by_path.get(str(path), 0)
+        count_f = 0
+        try:
+            with os.scandir(path) as it:
+                count_f = sum(1 for _ in it)
+        except OSError:
+            pass
+        rows.append({"label": label, "bytes": total_b, "human": human_size(total_b), "items": count_f})
+    rows.sort(key=lambda r: r["bytes"], reverse=True)
+    return rows
+
+
+def _shell_quote(val: str) -> str:
+    return "'" + val.replace("'", "'\"'\"'") + "'"
+
+
+def read_env_overrides() -> dict[str, str]:
+    if not ENV_JSON_FILE.is_file():
+        return {}
+    try:
+        raw = json.loads(ENV_JSON_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        if isinstance(k, str) and ENV_KEY_RE.match(k) and k not in ENV_PROTECTED_KEYS and isinstance(v, str):
+            out[k] = v
+    return out
+
+
+def _effective_env_value(key: str, overrides: dict[str, str]) -> tuple[str, str]:
+    if key in overrides:
+        return overrides[key], "saved"
+    rp = pod._rp_file_env()
+    val = os.environ.get(key) or rp.get(key) or ""
+    if val:
+        return val, "runtime"
+    if key == "HF_TOKEN":
+        db = aitk_db_path()
+        if db.is_file():
+            try:
+                with contextlib.closing(sqlite3.connect(f"file:{db.resolve()}?mode=ro", uri=True, timeout=2)) as conn:
+                    row = conn.execute("SELECT value FROM Settings WHERE key = 'HF_TOKEN'").fetchone()
+                    if row and row[0]:
+                        return str(row[0]), "toolkit"
+            except sqlite3.Error:
+                pass
+    return "", "unset"
+
+
+def get_env_config_payload() -> dict:
+    overrides = read_env_overrides()
+    known_keys = {k for k, _, _, _ in ENV_KNOWN_FIELDS}
+    items = []
+    for key, label, secret, placeholder in ENV_KNOWN_FIELDS:
+        val, source = _effective_env_value(key, overrides)
+        items.append({
+            "key": key,
+            "label": label,
+            "secret": secret,
+            "placeholder": placeholder,
+            "value": val,
+            "source": source,
+        })
+    custom = [
+        {"key": k, "value": v}
+        for k, v in sorted(overrides.items())
+        if k not in known_keys
+    ]
+    return {"fields": items, "custom": custom, "path": str(ENV_JSON_FILE)}
+
+
+def write_env_overrides(entries: dict[str, str]) -> dict[str, str]:
+    global PASSWORD, CSRF_KEY
+    cleaned: dict[str, str] = {}
+    for raw_k, raw_v in entries.items():
+        k = raw_k.strip()
+        if not k:
+            continue
+        if not ENV_KEY_RE.match(k):
+            raise ValueError(f"Invalid variable name: {k}")
+        if k in ENV_PROTECTED_KEYS:
+            raise ValueError(f"{k} cannot be overridden here")
+        v = str(raw_v).strip()
+        if v:
+            cleaned[k] = v
+
+    ENV_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        ENV_CONFIG_DIR.chmod(0o700)
+    except OSError:
+        pass
+
+    tmp_json = ENV_JSON_FILE.with_suffix(".tmp")
+    tmp_json.write_text(json.dumps(cleaned, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp_json.chmod(0o600)
+    tmp_json.replace(ENV_JSON_FILE)
+
+    sh_lines = ["# Managed by AI-Toolkit Workspace\n"]
+    for k, v in sorted(cleaned.items()):
+        sh_lines.append(f"export {k}={_shell_quote(v)}\n")
+    if "HF_TOKEN" in cleaned and "HUGGING_FACE_HUB_TOKEN" not in cleaned:
+        sh_lines.append(f"export HUGGING_FACE_HUB_TOKEN={_shell_quote(cleaned['HF_TOKEN'])}\n")
+    tmp_sh = ENV_SH_FILE.with_suffix(".tmp")
+    tmp_sh.write_text("".join(sh_lines), encoding="utf-8")
+    tmp_sh.chmod(0o600)
+    tmp_sh.replace(ENV_SH_FILE)
+
+    for k, v in cleaned.items():
+        os.environ[k] = v
+    if "HF_TOKEN" in cleaned:
+        os.environ["HUGGING_FACE_HUB_TOKEN"] = cleaned["HF_TOKEN"]
+        db = aitk_db_path()
+        if db.is_file():
+            try:
+                with contextlib.closing(sqlite3.connect(str(db), timeout=2)) as conn:
+                    conn.execute(
+                        "INSERT INTO Settings (key, value) VALUES ('HF_TOKEN', ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (cleaned["HF_TOKEN"],),
+                    )
+                    conn.commit()
+            except sqlite3.Error:
+                pass
+
+    if "ACCESS_PASSWORD" in cleaned and cleaned["ACCESS_PASSWORD"]:
+        PASSWORD = cleaned["ACCESS_PASSWORD"]
+        CSRF_KEY = hashlib.sha256(b"aitk-csrf:" + PASSWORD.encode()).digest()
+
+    rp_file = Path("/etc/rp_environment")
+    if rp_file.is_file():
+        try:
+            existing_lines = [
+                ln for ln in rp_file.read_text(encoding="utf-8", errors="replace").splitlines()
+                if not any(ln.startswith(f"export {k}=") for k in list(cleaned.keys()) + ["HUGGING_FACE_HUB_TOKEN"])
+            ]
+            for k, v in sorted(cleaned.items()):
+                existing_lines.append(f"export {k}={_shell_quote(v)}")
+            if "HF_TOKEN" in cleaned and "HUGGING_FACE_HUB_TOKEN" not in cleaned:
+                existing_lines.append(f"export HUGGING_FACE_HUB_TOKEN={_shell_quote(cleaned['HF_TOKEN'])}")
+            rp_file.write_text("\n".join(existing_lines) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+    return cleaned
+
+
+for _k, _v in read_env_overrides().items():
+    os.environ[_k] = _v
+if os.environ.get("HF_TOKEN") and not os.environ.get("HUGGING_FACE_HUB_TOKEN"):
+    os.environ["HUGGING_FACE_HUB_TOKEN"] = os.environ["HF_TOKEN"]
+if _clean_password():
+    PASSWORD = _clean_password()
+    CSRF_KEY = hashlib.sha256(b"aitk-csrf:" + PASSWORD.encode()).digest()
 
 
 def csrf_for(session: str) -> str:
@@ -654,6 +1086,120 @@ def file_icon(is_dir: bool, name: str) -> str:
     return "•"
 
 
+def render_env_modal(csrf: str) -> str:
+    return f"""
+<div class="modal-backdrop" id="env-modal" aria-hidden="true">
+  <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="env-modal-title" style="width:min(820px,100%)">
+    <div class="modal-hdr">
+      <h3 id="env-modal-title">Environment Configuration</h3>
+      <button type="button" class="sm" onclick="window.closeEnvModal()">✕ Close</button>
+    </div>
+    <div class="modal-body">
+      <div id="env-msg"></div>
+      <p class="muted" style="margin:0 0 12px;font-size:12.5px">
+        Saved to <code>/workspace/.config/aitk-workspace/env.json</code> so values persist across restarts. Leave a field blank to clear its saved override.
+      </p>
+      <form id="env-form" onsubmit="return window.saveEnvModal(event)">
+        <input type="hidden" name="csrf" id="env-csrf" value="{csrf}">
+        <div class="form-grid" id="env-known-grid" style="grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:10px"></div>
+        <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+            <strong style="font-size:12.5px;color:#fff">Custom Variables</strong>
+            <button type="button" class="sm" onclick="window.addCustomEnvRow('','')">+ Add Variable</button>
+          </div>
+          <div id="env-custom-rows" style="display:flex;flex-direction:column;gap:6px"></div>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:14px;padding-top:12px;border-top:1px solid var(--border)">
+          <button type="button" onclick="window.closeEnvModal()">Cancel</button>
+          <button type="submit" class="primary" id="env-save-btn">Save Environment</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+<script>
+(function(){{
+  const modal = document.getElementById('env-modal');
+  function escE(s) {{
+    return String(s ?? '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
+  }}
+  function setEnvMsg(text, ok) {{
+    const el = document.getElementById('env-msg');
+    if (!text) {{ el.innerHTML = ''; return; }}
+    el.innerHTML = '<div class="banner ' + (ok ? 'ok-b' : 'err-b') + '"><span></span><button type="button" class="sm" onclick="this.parentElement.remove()">✕</button></div>';
+    el.querySelector('span').textContent = text;
+  }}
+  function renderEnvState(data) {{
+    if (data.csrf) document.getElementById('env-csrf').value = data.csrf;
+    const grid = document.getElementById('env-known-grid');
+    grid.innerHTML = (data.fields || []).map((f, idx) => {{
+      const badge = f.source === 'saved'
+        ? '<span class="badge done" style="font-size:10px">saved</span>'
+        : (f.source !== 'unset' ? '<span class="badge" style="font-size:10px">' + escE(f.source) + '</span>' : '');
+      const inputId = 'env-f-' + idx;
+      const typ = f.secret ? 'password' : 'text';
+      const toggle = f.secret
+        ? '<button type="button" class="sm" onclick="const i=document.getElementById(\\'' + inputId + '\\');const s=i.type===\\'password\\';i.type=s?\\'text\\':\\'password\\';this.textContent=s?\\'Hide\\':\\'Show\\'">Show</button>'
+        : '';
+      return '<div class="field">' +
+        '<span class="lbl" style="display:flex;align-items:center;justify-content:space-between;gap:6px"><span>' + escE(f.label) + ' (<code>' + escE(f.key) + '</code>)</span>' + badge + '</span>' +
+        '<input type="hidden" name="env_key" value="' + escE(f.key) + '">' +
+        '<div style="display:flex;gap:5px"><input id="' + inputId + '" type="' + typ + '" name="env_val" class="mono" style="flex:1" value="' + escE(f.value || '') + '" placeholder="' + escE(f.placeholder || '') + '" autocomplete="off">' + toggle + '</div>' +
+        '</div>';
+    }}).join('');
+    const customBox = document.getElementById('env-custom-rows');
+    customBox.innerHTML = '';
+    (data.custom || []).forEach(c => window.addCustomEnvRow(c.key, c.value));
+  }}
+  window.addCustomEnvRow = function(k, v) {{
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;gap:6px;align-items:center';
+    row.innerHTML =
+      '<input name="env_key" class="mono" style="width:210px" placeholder="VAR_NAME" value="' + escE(k || '') + '">' +
+      '<input name="env_val" class="mono" style="flex:1" placeholder="value" value="' + escE(v || '') + '">' +
+      '<button type="button" class="sm danger" onclick="this.parentElement.remove()">✕</button>';
+    document.getElementById('env-custom-rows').appendChild(row);
+  }};
+  window.openEnvModal = async function() {{
+    setEnvMsg('', true);
+    modal.classList.add('open');
+    modal.setAttribute('aria-hidden', 'false');
+    const r = await fetch((window.HUB_BASE || '') + '/api/env', {{ credentials: 'same-origin' }});
+    if (r.ok) renderEnvState(await r.json());
+  }};
+  window.closeEnvModal = function() {{
+    modal.classList.remove('open');
+    modal.setAttribute('aria-hidden', 'true');
+  }};
+  modal.addEventListener('click', e => {{ if (e.target === modal) window.closeEnvModal(); }});
+  document.addEventListener('keydown', e => {{ if (e.key === 'Escape' && modal.classList.contains('open')) window.closeEnvModal(); }});
+  window.saveEnvModal = async function(ev) {{
+    ev.preventDefault();
+    const btn = document.getElementById('env-save-btn');
+    btn.disabled = true;
+    try {{
+      const body = new URLSearchParams(new FormData(document.getElementById('env-form')));
+      const r = await fetch((window.HUB_BASE || '') + '/env/save', {{
+        method: 'POST',
+        headers: {{ 'Accept': 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' }},
+        body: body.toString(),
+        credentials: 'same-origin'
+      }});
+      const data = await r.json();
+      setEnvMsg(data.message || data.error, r.ok && !data.error);
+      if (data.fields) renderEnvState(data);
+    }} catch (err) {{
+      setEnvMsg('Save failed: ' + err, false);
+    }} finally {{
+      btn.disabled = false;
+    }}
+    return false;
+  }};
+}})();
+</script>
+"""
+
+
 def render_remotes_modal(csrf: str) -> str:
     s3_meta = json.dumps(remotes.S3_PROVIDERS)
     oauth_meta = json.dumps({k: v["default_name"] for k, v in remotes.OAUTH_PROVIDERS.items()})
@@ -672,15 +1218,21 @@ def render_remotes_modal(csrf: str) -> str:
     </div>
     <div class="modal-body">
       <div id="rm-msg"></div>
-      <div class="card" style="margin-bottom:12px;background:#111117">
+      <div class="card" style="margin-bottom:12px;background:#0f0f0f">
         <div class="card-head" style="margin-bottom:6px">
           <span class="card-title">Configured Remotes</span>
-          <span class="muted" style="font-size:11.5px">Saved on <code>/workspace/.config/rclone/rclone.conf</code></span>
+          <div class="act-row">
+            <a class="btn sm" href="/remotes/export">⬇ Export rclone.conf</a>
+            <label class="btn sm" style="margin:0;cursor:pointer">
+              ⬆ Import .conf
+              <input type="file" id="rm-import-file" accept=".conf,.cfg,.txt,text/plain" style="display:none" onchange="window.importRcloneFile(this)">
+            </label>
+          </div>
         </div>
         <div id="rm-list"></div>
       </div>
 
-      <div class="card" style="margin-bottom:0;background:#111117">
+      <div class="card" style="margin-bottom:0;background:#0f0f0f">
         <div class="card-title" style="margin-bottom:4px">Add / Update Remote</div>
         <div class="provider-tabs" id="rm-tabs">
           <button type="button" class="pill active" data-pane="oauth">OAuth (Drive / Dropbox / Box)</button>
@@ -794,10 +1346,16 @@ def render_remotes_modal(csrf: str) -> str:
           <form onsubmit="return submitRemoteForm(event, 'raw')">
             <input type="hidden" name="csrf" value="{csrf}">
             <div class="field">
-              <span class="lbl">Full <code>rclone.conf</code></span>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px">
+                <span class="lbl">Full <code>rclone.conf</code></span>
+                <div class="act-row">
+                  <a class="btn sm" href="/remotes/export">⬇ Download rclone.conf</a>
+                  <button type="button" class="sm" onclick="navigator.clipboard.writeText(document.getElementById('rm-raw-text').value)">Copy</button>
+                </div>
+              </div>
               <textarea name="config" id="rm-raw-text" rows="11" class="mono"></textarea>
             </div>
-            <div style="margin-top:10px"><button class="danger">Overwrite rclone.conf</button></div>
+            <div style="margin-top:10px"><button class="primary">Save rclone.conf</button></div>
           </form>
         </div>
       </div>
@@ -970,6 +1528,29 @@ def render_remotes_modal(csrf: str) -> str:
     }} finally {{ if (btn) btn.disabled = false; }}
   }};
 
+  window.importRcloneFile = async function(input) {{
+    const f = input.files && input.files[0];
+    if (!f) return;
+    try {{
+      const text = await f.text();
+      if (!text.trim()) {{ setMsg('Selected file is empty.', false); return; }}
+      const body = new URLSearchParams({{ csrf: CSRF, config: text }});
+      const r = await fetch((window.HUB_BASE || '') + '/remotes/raw', {{
+        method: 'POST',
+        headers: {{ 'Accept': 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' }},
+        body: body.toString(),
+        credentials: 'same-origin'
+      }});
+      const data = await r.json();
+      setMsg(data.message || data.error, r.ok && !data.error);
+      if (data.remotes) renderModalState(data);
+    }} catch (err) {{
+      setMsg('Import failed: ' + err, false);
+    }} finally {{
+      input.value = '';
+    }}
+  }};
+
   window.submitRemoteForm = async function(ev, act) {{
     ev.preventDefault();
     const form = ev.target;
@@ -1081,8 +1662,9 @@ class Handler(BaseHTTPRequestHandler):
             nav = (
                 '<nav>'
                 '<a href="/~/">Workspace Shell</a>'
-                f'<a href="/browse/"{nav_cls("files")}>Files</a>'
+                f'<a href="/runs"{nav_cls("runs")}>Runs</a>'
                 f'<a href="/datasets"{nav_cls("datasets")}>Datasets</a>'
+                f'<a href="/browse/"{nav_cls("files")}>Files</a>'
                 f'<a href="/sync"{nav_cls("sync")}>Sync &amp; Status</a>'
                 '</nav>'
                 f'<form method="post" action="/logout"><input type="hidden" name="csrf" value="{csrf_for(session)}">'
@@ -1145,6 +1727,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.status(session)
         if path == "/api/remotes":
             return self.api_remotes(session)
+        if path == "/api/env":
+            return self.send_json(get_env_config_payload())
+        if path == "/api/workspace-usage":
+            return self.send_json({"items": scan_workspace_breakdown()})
+        if path == "/api/file-text":
+            return self.api_file_text(query.get("path", [""])[0])
         if path == "/api/logs":
             svc = query.get("service", ["aitk"])[0]
             try:
@@ -1170,10 +1758,17 @@ class Handler(BaseHTTPRequestHandler):
             )
             return self.send_html(self.page("Log out", body, session, embed=embed))
         if path == "/":
-            return self.redirect("/browse/")
+            return self.redirect("/runs")
+        if path == "/runs":
+            return self.runs_page(session, "", embed=embed)
         if path.startswith("/browse/") or path == "/browse":
             sub = path[len("/browse/"):] if path.startswith("/browse/") else ""
-            return self.browse(sub, session, embed=embed)
+            try:
+                page_num = max(1, int(query.get("page", ["1"])[0]))
+            except ValueError:
+                page_num = 1
+            sort_by = query.get("sort", ["name"])[0]
+            return self.browse(sub, session, embed=embed, page_num=page_num, sort_by=sort_by)
         if path.startswith("/dl/"):
             return self.download(path[len("/dl/"):], inline="inline" in query)
         if path.startswith("/zip/") or path == "/zip":
@@ -1181,10 +1776,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.zip_dir(sub)
         if path == "/sync":
             open_remotes = query.get("remotes", [""])[0] == "1"
+            open_env = query.get("env", [""])[0] == "1"
             focus_job = query.get("job", [""])[0]
-            return self.sync_page(session, query.get("path", [""])[0], "", embed=embed, open_remotes=open_remotes, focus_job=focus_job)
+            return self.sync_page(session, query.get("path", [""])[0], "", embed=embed, open_remotes=open_remotes, open_env=open_env, focus_job=focus_job)
         if path.startswith("/jobs/"):
             return self.job_page(path[len("/jobs/"):], session, embed=embed)
+        if path == "/remotes/export":
+            return self.remotes_export()
         if path == "/remotes":
             return self.redirect("/sync?remotes=1")
         if path == "/pod":
@@ -1201,13 +1799,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def route_post(self):
         path = urlsplit(self.path).path
-        if path == "/datasets/upload":
+        if path in ("/datasets/upload", "/datasets/upload-chunk", "/files/upload-chunk"):
             session = self.session()
             if not session:
                 if self.wants_json():
                     return self.send_json({"error": "session expired, please sign in again"}, 401)
                 return self.redirect("/login")
-            return self.dataset_upload(session)
+            if path == "/datasets/upload":
+                return self.dataset_upload(session)
+            if path == "/datasets/upload-chunk":
+                return self.dataset_upload_chunk(session)
+            return self.files_upload_chunk(session)
         form = self.read_form()
         if form is None:
             return self.send_error(413)
@@ -1225,6 +1827,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/logout":
             with SESSIONS_LOCK:
                 SESSIONS.pop(session, None)
+                _save_sessions()
             cookie = "hub_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
             if self.secure_cookie():
                 cookie += "; Secure"
@@ -1233,12 +1836,24 @@ class Handler(BaseHTTPRequestHandler):
             return self.start_transfer(form, session)
         if path == "/sync/quick":
             return self.quick_sync(form, session)
+        if path == "/sync/dataset-zip":
+            return self.dataset_zip_sync(form, session)
+        if path == "/sync/datasets-bundle":
+            return self.datasets_bundle_sync(form, session)
+        if path == "/files/save":
+            return self.file_save(form)
+        if path == "/files/delete":
+            return self.file_delete(form)
         if path.startswith("/jobs/stop/"):
             return self.stop_job(path[len("/jobs/stop/"):])
         if path == "/datasets/import":
             return self.dataset_import(form, session)
         if path == "/datasets/export":
             return self.dataset_export_start(form, session)
+        if path == "/datasets/pull-zips":
+            return self.datasets_pull_zips(form, session)
+        if path == "/env/save":
+            return self.env_save(session)
         if path.startswith("/remotes/"):
             return self.remotes_post(path[len("/remotes/"):], form, session)
         if path.startswith("/pod/"):
@@ -1293,6 +1908,7 @@ class Handler(BaseHTTPRequestHandler):
             for key in [k for k, exp in SESSIONS.items() if exp < now]:
                 del SESSIONS[key]
             SESSIONS[token] = now + SESSION_TTL
+            _save_sessions()
         cookie = f"hub_session={token}; Path=/; Max-Age={SESSION_TTL}; HttpOnly; SameSite=Lax"
         if self.secure_cookie():
             cookie += "; Secure"
@@ -1304,12 +1920,15 @@ class Handler(BaseHTTPRequestHandler):
             ordered = sorted(JOBS.values(), key=lambda j: j["started"], reverse=True)[:15]
             jobs = [serialize_job(j) for j in ordered]
         rem_details = remotes.remote_details()
+        aitk_jobs = aitk_jobs_summary(include_loss=False)
+        active_train = next((j for j in aitk_jobs if j["status"] in ("running", "stopping", "queued")), None)
         self.send_json({
             "brand": BRAND,
             "csrf": csrf_for(session),
             "workspace": {"path": str(ROOT), "free": usage.free, "total": usage.total},
             "gpus": gpu_status(),
             "jobs": jobs,
+            "aitk_active": active_train,
             "base": BASE_PATH,
             "pod": pod.info(),
             "remotes": [r["name"] for r in rem_details],
@@ -1325,9 +1944,432 @@ class Handler(BaseHTTPRequestHandler):
             "csrf": csrf_for(session),
         })
 
+    # ---------------------------------------------------------------- runs
+
+    def runs_page(self, session: str, message: str, embed: bool = False):
+        csrf = csrf_for(session)
+        out_root = training_root()
+        inside = out_root == ROOT or out_root.is_relative_to(ROOT)
+        rem_details = remotes.remote_details()
+        primary_remote = rem_details[0]["name"] if rem_details else ""
+        rem_opts = "".join(
+            f'<option value="{esc(r["name"])}">{esc(r["name"])} ({esc(r["type"])} · {esc(r["default_dir"] or "/")})</option>'
+            for r in rem_details
+        )
+
+        jobs_by_name = {j["name"]: j for j in aitk_jobs_summary(include_loss=True)}
+        run_dirs: list[Path] = []
+        if out_root.is_dir():
+            try:
+                with os.scandir(out_root) as it:
+                    run_dirs = [
+                        Path(de.path)
+                        for de in it
+                        if not de.name.startswith(".") and de.is_dir(follow_symlinks=True)
+                    ]
+            except OSError:
+                run_dirs = []
+
+        def _run_sort_key(d: Path):
+            j = jobs_by_name.get(d.name)
+            is_live = 0 if (j and j["status"] in ("running", "queued", "stopping")) else 1
+            try:
+                mt = d.stat().st_mtime
+            except OSError:
+                mt = 0.0
+            return (is_live, -mt, d.name.lower())
+
+        run_dirs.sort(key=_run_sort_key)
+
+        cards: list[str] = []
+        gallery_items: list[dict] = []
+        for rdir in run_dirs:
+            rname = rdir.name
+            rrel = rel_of(rdir) if inside else ""
+            jmeta = jobs_by_name.get(rname)
+            status_lbl = jmeta["status"] if jmeta else "saved"
+            is_active = status_lbl in ("running", "queued", "stopping")
+            st_cls = "running" if is_active else ("done" if status_lbl in ("completed", "done", "saved") else "")
+
+            ckpts: list[tuple[int, str, int, float]] = []
+            opt_bytes = 0
+            has_cfg = False
+            has_notes = False
+            try:
+                with os.scandir(rdir) as rit:
+                    for de in rit:
+                        if not de.is_file(follow_symlinks=False):
+                            continue
+                        low = de.name.lower()
+                        if low.endswith((".safetensors", ".ckpt")):
+                            st = de.stat()
+                            m = CKPT_STEP_RE.search(de.name)
+                            step_num = int(m.group(1)) if m else 999999999
+                            ckpts.append((step_num, de.name, st.st_size, st.st_mtime))
+                        elif low.startswith("optimizer") and low.endswith(".pt"):
+                            try:
+                                opt_bytes += de.stat().st_size
+                            except OSError:
+                                pass
+                        elif de.name in ("config.yaml", ".job_config.json"):
+                            has_cfg = True
+                        elif de.name == "notes.md":
+                            has_notes = True
+            except OSError:
+                pass
+            ckpts.sort(key=lambda c: (c[0], c[1]))
+
+            samples_dir = rdir / "samples"
+            sample_files: list[tuple[int, int, str]] = []
+            if samples_dir.is_dir():
+                try:
+                    with os.scandir(samples_dir) as sit:
+                        for sde in sit:
+                            if sde.name.startswith(".") or not sde.is_file(follow_symlinks=False):
+                                continue
+                            slow = sde.name.lower()
+                            if slow.endswith((".jpg", ".jpeg", ".png", ".webp")):
+                                sm = STEP_SAMPLE_RE.search(sde.name)
+                                s_step = int(sm.group(1)) if sm else -1
+                                s_idx = int(sm.group(2)) if sm else 0
+                                sample_files.append((s_step, s_idx, sde.name))
+                except OSError:
+                    pass
+            sample_files.sort(key=lambda x: (-x[0], x[1], x[2]))
+
+            chips = []
+            if jmeta and jmeta["total_steps"]:
+                pct_txt = f" ({jmeta['percent']}%)" if jmeta["percent"] is not None else ""
+                chips.append(f'<span class="stat-chip"><span class="k">Step</span>{jmeta["step"]}/{jmeta["total_steps"]}{pct_txt}</span>')
+            if jmeta and jmeta.get("speed"):
+                chips.append(f'<span class="stat-chip"><span class="k">Speed</span>{esc(jmeta["speed"])}</span>')
+            if jmeta and jmeta.get("elapsed_sec"):
+                chips.append(f'<span class="stat-chip"><span class="k">Runtime</span>{esc(_format_eta(jmeta["elapsed_sec"]))}</span>')
+            if jmeta and jmeta.get("eta"):
+                chips.append(f'<span class="stat-chip"><span class="k">ETA</span>{esc(jmeta["eta"])}</span>')
+            if jmeta and jmeta.get("loss") is not None:
+                chips.append(f'<span class="stat-chip"><span class="k">Loss</span>{jmeta["loss"]:.4f}</span>')
+            if jmeta and jmeta.get("trigger_word"):
+                chips.append(f'<span class="stat-chip"><span class="k">Trigger</span>{esc(jmeta["trigger_word"])}</span>')
+            chips.append(f'<span class="stat-chip"><span class="k">Checkpoints</span>{len(ckpts)}</span>')
+            chips.append(f'<span class="stat-chip"><span class="k">Samples</span>{len(sample_files)}</span>')
+            if opt_bytes:
+                chips.append(f'<span class="stat-chip"><span class="k">Optimizer</span>{human_size(opt_bytes)}</span>')
+
+            aitk_job_btn = ""
+            if jmeta and jmeta.get("id"):
+                jurl = f"/jobs/{quote(jmeta['id'])}"
+                aitk_job_btn = (
+                    f'<a class="btn sm primary" href="/~{jurl}" target="_top" '
+                    f'onclick="return openInAitk({esc(json.dumps(jurl))}, event)">Open Job in AI Toolkit ↗</a>'
+                )
+            sync_run_btn = ""
+            if primary_remote and inside:
+                sync_run_btn = (
+                    f'<button type="button" class="sm primary" onclick="syncRunFolder(this, {esc(json.dumps(rrel))})">'
+                    f'⬆ Backup Run</button>'
+                )
+            cfg_btn = ""
+            if inside and (rdir / "config.yaml").is_file():
+                cfg_rel = f"{rrel}/config.yaml"
+                cfg_btn = f'<button type="button" class="sm" onclick="openTextModal({esc(json.dumps(cfg_rel))})">config.yaml</button>'
+            notes_btn = ""
+            if inside and has_notes:
+                notes_rel = f"{rrel}/notes.md"
+                notes_btn = f'<button type="button" class="sm" onclick="openTextModal({esc(json.dumps(notes_rel))})">notes.md</button>'
+            files_btn = f'<a class="btn sm" href="/browse/{url_path(rrel)}/">Files</a>' if inside else ""
+            zip_btn = f'<a class="btn sm" href="/zip/{url_path(rrel)}">Zip run</a>' if inside else ""
+
+            ckpt_html = ""
+            if ckpts and inside:
+                crows = []
+                for step_num, cname, csize, cmtime in reversed(ckpts):
+                    crel = f"{rrel}/{cname}"
+                    chref = url_path(crel)
+                    step_badge = f"step {step_num}" if step_num < 999999999 else "final"
+                    push_c = (
+                        f'<button type="button" class="sm" onclick="syncSingleCkpt(this, {esc(json.dumps(crel))})">⬆ Cloud</button>'
+                        if primary_remote
+                        else ""
+                    )
+                    crows.append(
+                        f'<tr><td class="name-cell"><span class="ico">🧠</span><strong>{esc(cname)}</strong> <span class="badge">{step_badge}</span></td>'
+                        f'<td class="num">{human_size(csize)}</td>'
+                        f'<td class="date">{datetime.fromtimestamp(cmtime).strftime("%Y-%m-%d %H:%M")}</td>'
+                        f'<td class="act"><div class="act-row">{push_c}<a class="btn sm" href="/dl/{chref}">⬇ Download</a></div></td></tr>'
+                    )
+                ckpt_html = (
+                    '<div class="table-wrap" style="margin-top:8px"><table class="dense">'
+                    f'<tbody>{"".join(crows)}</tbody></table></div>'
+                )
+
+            sample_html = ""
+            if sample_files and inside:
+                shown = sample_files[:12]
+                tiles = []
+                for s_step, s_idx, sname in shown:
+                    srel = f"{rrel}/samples/{sname}"
+                    raw_surl = f"/dl/{url_path(srel)}?inline=1"
+                    g_idx = len(gallery_items)
+                    lbl = f"step {s_step} #{s_idx}" if s_step >= 0 else sname
+                    gallery_items.append({"src": with_base(raw_surl), "title": f"{rname} · {lbl} ({sname})"})
+                    tiles.append(
+                        f'<div class="sample-tile" onclick="openSampleLight({g_idx})">'
+                        f'<img loading="lazy" src="{esc(raw_surl)}" alt="{esc(lbl)}">'
+                        f'<div class="cap"><span>{esc(lbl)}</span></div></div>'
+                    )
+                more_link = (
+                    f'<div style="margin-top:6px;font-size:12px"><a href="/browse/{url_path(rrel + "/samples")}/">View all {len(sample_files)} sample images &rarr;</a></div>'
+                    if len(sample_files) > len(shown)
+                    else ""
+                )
+                sample_html = f'<div class="sample-strip">{"".join(tiles)}</div>{more_link}'
+
+            pbar_html = ""
+            if jmeta and jmeta["percent"] is not None and is_active:
+                pbar_html = f'<div class="pbar" style="margin:8px 0"><i style="width:{jmeta["percent"]}%"></i></div>'
+
+            cards.append(
+                f'<div class="run-card{" active-run" if is_active else ""}">'
+                f'<div class="card-head" style="margin-bottom:4px">'
+                f'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'
+                f'<h3 class="card-title" style="font-size:15px">{esc(rname)}</h3>'
+                f'<span class="badge {st_cls}">{esc(status_lbl)}</span>'
+                + (f'<span class="muted" style="font-size:12px">datasets: {esc(", ".join(jmeta["datasets"]))}</span>' if jmeta and jmeta["datasets"] else "")
+                + f'</div>'
+                f'<div class="act-row" style="flex-wrap:wrap">{aitk_job_btn}{sync_run_btn}{cfg_btn}{notes_btn}{files_btn}{zip_btn}</div>'
+                f'</div>'
+                f'{pbar_html}'
+                f'<div class="stat-chips">{"".join(chips)}</div>'
+                f'{ckpt_html}{sample_html}'
+                f'</div>'
+            )
+
+        empty_html = (
+            f'<div class="card"><p class="muted" style="margin:0">No training output folders in <code>{esc(out_root)}</code> yet. '
+            '<a href="/~/jobs/new" target="_top" onclick="return openInAitk(\'/jobs/new\', event)">Create a job in AI Toolkit ↗</a></p></div>'
+        )
+        top_sync = ""
+        if rem_details:
+            top_sync = (
+                f'<select id="runs-remote" style="min-width:185px">{rem_opts}</select>'
+                '<button type="button" class="sm primary" onclick="syncAllRuns(this)">⬆ Backup All Runs</button>'
+            )
+        else:
+            top_sync = '<a class="btn sm accent pill" href="/sync?remotes=1">+ Configure Cloud Remote</a>'
+
+        msg = f'<div class="banner">{message}</div>' if message else ""
+        body = f"""{msg}
+<div class="toolbar">
+  <strong style="color:#fff">Training Runs</strong>
+  <span class="muted" style="font-size:12px">{len(run_dirs)} run(s) in <code>{esc(out_root)}</code></span>
+  <div class="spacer"></div>
+  {top_sync}
+  <a class="btn sm" href="/~/jobs" target="_top" onclick="return openInAitk('/jobs', event)">All Jobs in AI Toolkit ↗</a>
+</div>
+{"".join(cards) if cards else empty_html}
+
+<div class="modal-backdrop" id="sample-modal" onclick="if(event.target===this)closeSampleLight()">
+  <div class="modal-box" style="width:94vw;max-width:1680px;height:92vh;max-height:92vh">
+    <div class="modal-hdr">
+      <h3 id="sample-modal-title">Sample</h3>
+      <div class="act-row">
+        <button type="button" class="sm" onclick="stepSampleLight(-1)">&larr; Prev</button>
+        <button type="button" class="sm" onclick="stepSampleLight(1)">Next &rarr;</button>
+        <button type="button" class="sm" onclick="closeSampleLight()">✕</button>
+      </div>
+    </div>
+    <div class="modal-body" style="flex:1;display:flex;align-items:center;justify-content:center;overflow:auto"><img id="sample-modal-img" style="max-width:100%;max-height:100%;object-fit:contain;border-radius:6px" alt=""></div>
+  </div>
+</div>
+
+{self._text_editor_modal_html(csrf)}
+
+<script>
+(function(){{
+  const CSRF = {json.dumps(csrf)};
+  const GALLERY = {json.dumps(gallery_items)};
+  let curIdx = 0;
+
+  function selectedRemote() {{
+    const el = document.getElementById('runs-remote');
+    return el ? el.value : '';
+  }}
+
+  window.syncAllRuns = function(btn) {{
+    const rem = selectedRemote();
+    if (!rem) return;
+    window.quickSync(btn, {{ csrf: CSRF, direction: 'push', local: 'ai-toolkit/output', remote: rem, skip_run_bloat: '1', include_configs: '1' }});
+  }};
+
+  window.syncRunFolder = function(btn, relPath) {{
+    const rem = selectedRemote();
+    if (!rem) return;
+    window.quickSync(btn, {{ csrf: CSRF, direction: 'push', local: relPath, remote: rem, skip_run_bloat: '1', include_configs: '1' }});
+  }};
+
+  window.syncSingleCkpt = function(btn, relPath) {{
+    const rem = selectedRemote();
+    if (!rem) return;
+    window.quickSync(btn, {{ csrf: CSRF, direction: 'push', local: relPath, remote: rem }});
+  }};
+
+  window.openSampleLight = function(idx) {{
+    if (!GALLERY.length) return;
+    curIdx = (idx + GALLERY.length) % GALLERY.length;
+    document.getElementById('sample-modal-title').textContent = GALLERY[curIdx].title + ' (' + (curIdx + 1) + '/' + GALLERY.length + ')';
+    document.getElementById('sample-modal-img').src = GALLERY[curIdx].src;
+    document.getElementById('sample-modal').classList.add('open');
+  }};
+  window.closeSampleLight = function() {{ document.getElementById('sample-modal').classList.remove('open'); }};
+  window.stepSampleLight = function(delta) {{ window.openSampleLight(curIdx + delta); }};
+
+  document.addEventListener('keydown', e => {{
+    const m = document.getElementById('sample-modal');
+    if (!m.classList.contains('open')) return;
+    if (e.key === 'Escape') window.closeSampleLight();
+    else if (e.key === 'ArrowLeft') window.stepSampleLight(-1);
+    else if (e.key === 'ArrowRight') window.stepSampleLight(1);
+  }});
+}})();
+</script>
+"""
+        self.send_html(self.page("Runs", body, session, active_nav="runs", embed=embed))
+
+    def _text_editor_modal_html(self, csrf: str) -> str:
+        return f"""
+<div class="modal-backdrop" id="txt-modal" onclick="if(event.target===this)closeTextModal()">
+  <div class="modal-box" style="width:94vw;max-width:1680px;height:90vh;max-height:90vh">
+    <div class="modal-hdr">
+      <h3 id="txt-modal-title" class="mono" style="font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">File</h3>
+      <div class="act-row">
+        <span id="txt-modal-status" class="muted" style="font-size:11.5px"></span>
+        <button type="button" class="sm primary" id="txt-save-btn" onclick="saveTextModal()">Save</button>
+        <button type="button" class="sm" onclick="closeTextModal()">✕ Close</button>
+      </div>
+    </div>
+    <div class="modal-body" style="flex:1;display:flex;flex-direction:column;min-height:0;overflow:hidden;padding:12px 14px">
+      <textarea id="txt-modal-area" class="mono" spellcheck="false" style="flex:1;width:100%;height:100%;min-height:0;resize:none;font-size:13px;line-height:1.5;padding:10px 12px"></textarea>
+    </div>
+  </div>
+</div>
+<script>
+(function(){{
+  const T_CSRF = {json.dumps(csrf)};
+  let curTextPath = '';
+  window.openTextModal = async function(relPath) {{
+    curTextPath = relPath;
+    document.getElementById('txt-modal-title').textContent = relPath;
+    document.getElementById('txt-modal-status').textContent = 'Loading…';
+    const area = document.getElementById('txt-modal-area');
+    const saveBtn = document.getElementById('txt-save-btn');
+    area.value = '';
+    document.getElementById('txt-modal').classList.add('open');
+    const r = await fetch((window.HUB_BASE || '') + '/api/file-text?path=' + encodeURIComponent(relPath), {{ credentials: 'same-origin' }});
+    const d = await r.json();
+    if (!r.ok || d.error) {{
+      document.getElementById('txt-modal-status').textContent = d.error || 'Failed to read';
+      saveBtn.style.display = 'none';
+      return;
+    }}
+    area.value = d.content || '';
+    area.readOnly = !d.editable;
+    saveBtn.style.display = d.editable ? 'inline-flex' : 'none';
+    document.getElementById('txt-modal-status').textContent = d.truncated ? 'Showing last 256 KB (read-only)' : (d.editable ? 'Editable' : 'Read-only');
+  }};
+  window.closeTextModal = function() {{ document.getElementById('txt-modal').classList.remove('open'); }};
+  window.saveTextModal = async function() {{
+    if (!curTextPath) return;
+    const btn = document.getElementById('txt-save-btn');
+    const st = document.getElementById('txt-modal-status');
+    btn.disabled = true;
+    try {{
+      const body = new URLSearchParams({{ csrf: T_CSRF, path: curTextPath, content: document.getElementById('txt-modal-area').value }});
+      const r = await fetch((window.HUB_BASE || '') + '/files/save', {{
+        method: 'POST',
+        headers: {{ 'Accept': 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' }},
+        body: body.toString(),
+        credentials: 'same-origin'
+      }});
+      const d = await r.json();
+      st.textContent = (r.ok && !d.error) ? 'Saved ✓' : (d.error || 'Save failed');
+    }} finally {{ btn.disabled = false; }}
+  }};
+  document.addEventListener('keydown', e => {{
+    const tm = document.getElementById('txt-modal');
+    if (!tm || !tm.classList.contains('open')) return;
+    if (e.key === 'Escape') window.closeTextModal();
+    else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {{
+      const sb = document.getElementById('txt-save-btn');
+      if (sb && sb.style.display !== 'none') {{ e.preventDefault(); window.saveTextModal(); }}
+    }}
+  }});
+}})();
+</script>
+"""
+
+    def api_file_text(self, rel: str):
+        target = resolve_rel(rel)
+        if target is None or not target.is_file():
+            return self.send_json({"error": "File not found"}, 404)
+        size = target.stat().st_size
+        ext = target.suffix.lower()
+        max_read = 256 * 1024
+        truncated = size > max_read
+        with open(target, "rb") as fh:
+            if truncated:
+                fh.seek(size - max_read)
+            raw = fh.read(max_read)
+        text = ANSI_RE.sub("", raw.replace(b"\r", b"\n").decode("utf-8", errors="replace"))
+        editable = (ext in EDITABLE_TEXT_EXTS and ext != ".log" and not truncated and size <= 512 * 1024)
+        self.send_json({"path": rel_of(target), "content": text, "editable": editable, "truncated": truncated})
+
+    def file_save(self, form: dict[str, str]):
+        rel = form.get("path", "").strip()
+        target = resolve_rel(rel)
+        if target is None or target == ROOT or not target.is_file():
+            return self.send_json({"error": "Target file not found"}, 404)
+        if target.suffix.lower() not in EDITABLE_TEXT_EXTS or target.suffix.lower() == ".log":
+            return self.send_json({"error": "Editing this file type is not permitted"}, 400)
+        content = form.get("content", "").replace("\r\n", "\n")
+        tmp = target.with_name(f".{target.name}.tmp-{secrets.token_hex(3)}")
+        try:
+            tmp.write_text(content, encoding="utf-8")
+            tmp.replace(target)
+        finally:
+            tmp.unlink(missing_ok=True)
+        self.send_json({"ok": True})
+
+    def file_delete(self, form: dict[str, str]):
+        rel = form.get("path", "").strip().strip("/")
+        target = resolve_rel(rel)
+        if target is None or target == ROOT or not target.exists():
+            return self.send_json({"error": "Path not found"}, 404)
+        protected = {
+            ROOT / "ai-toolkit",
+            ROOT / "ai-toolkit" / "output",
+            ROOT / "ai-toolkit" / "datasets",
+            ROOT / "ai-toolkit" / "models",
+            ROOT / "ai-toolkit" / "config",
+            ROOT / "ai-toolkit" / "data",
+            ROOT / "ai-toolkit" / "aitk_db.db",
+            ROOT / ".config",
+            ROOT / ".local",
+        }
+        if target in protected:
+            return self.send_json({"error": "Protected workspace root cannot be deleted"}, 400)
+        try:
+            if target.is_symlink() or target.is_file():
+                target.unlink()
+            elif target.is_dir():
+                shutil.rmtree(target)
+        except OSError as exc:
+            return self.send_json({"error": str(exc)}, 500)
+        self.send_json({"ok": True})
+
     # ---------------------------------------------------------------- files
 
-    def browse(self, rel: str, session: str, embed: bool = False):
+    def browse(self, rel: str, session: str, embed: bool = False, page_num: int = 1, sort_by: str = "name"):
         target = resolve_rel(rel)
         if target is None or not target.exists():
             return self.send_error(404)
@@ -1372,13 +2414,53 @@ class Handler(BaseHTTPRequestHandler):
                 f'<tr><td class="name-cell"><span class="ico">↩</span><a href="{parent_href}">..</a></td>'
                 '<td class="num">—</td><td class="date"></td><td class="act"></td></tr>'
             )
+        # Use os.scandir d_type (no per-entry stat() during sort) and paginate at 250 items
+        # so folders with thousands of dataset images/captions load in <50ms over RunPod FUSE volumes.
+        raw_entries: list[tuple[bool, str, os.DirEntry]] = []
         try:
-            entries = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+            with os.scandir(target) as it:
+                for de in it:
+                    if de.name in (".uploads", ".exports"):
+                        continue
+                    try:
+                        is_d = de.is_dir(follow_symlinks=True)
+                    except OSError:
+                        continue
+                    raw_entries.append((is_d, de.name.lower(), de))
         except PermissionError:
-            entries = []
-        for entry in entries:
-            if entry.name in (".uploads", ".exports"):
-                continue
+            pass
+
+        total_entries = len(raw_entries)
+        if sort_by in ("newest", "size") and total_entries <= 500:
+            enriched: list[tuple[bool, float, int, str, os.DirEntry]] = []
+            for is_d, low, de in raw_entries:
+                try:
+                    st = de.stat()
+                    mt, sz = st.st_mtime, st.st_size
+                except OSError:
+                    mt, sz = 0.0, 0
+                enriched.append((is_d, mt, sz, low, de))
+            if sort_by == "newest":
+                enriched.sort(key=lambda x: (not x[0], -x[1], x[3]))
+            else:
+                enriched.sort(key=lambda x: (not x[0], -x[2], x[3]))
+            raw_entries = [(x[0], x[3], x[4]) for x in enriched]
+        else:
+            sort_by = "name"
+            raw_entries.sort(key=lambda item: (not item[0], item[1]))
+
+        per_page = 250
+        total_pages = max(1, (total_entries + per_page - 1) // per_page)
+        page_num = min(max(1, page_num), total_pages)
+        page_slice = raw_entries[(page_num - 1) * per_page : page_num * per_page]
+
+        protected_rels = {
+            "ai-toolkit", "ai-toolkit/output", "ai-toolkit/datasets", "ai-toolkit/models",
+            "ai-toolkit/config", "ai-toolkit/data", "ai-toolkit/aitk_db.db", ".config", ".local",
+        }
+        img_gallery: list[dict] = []
+
+        for is_d, _, entry in page_slice:
             try:
                 stat = entry.stat()
             except OSError:
@@ -1386,8 +2468,14 @@ class Handler(BaseHTTPRequestHandler):
             entry_rel = f"{rel_dir}/{entry.name}" if rel_dir else entry.name
             href = url_path(entry_rel)
             mtime = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M")
-            icon = file_icon(entry.is_dir(), entry.name)
-            if entry.is_dir():
+            icon = file_icon(is_d, entry.name)
+            can_del = entry_rel not in protected_rels
+            del_btn = (
+                f'<button type="button" class="sm danger" title="Delete" onclick="deleteEntry(this, {esc(json.dumps(entry_rel))})">✕</button>'
+                if can_del
+                else ""
+            )
+            if is_d:
                 aitk_btn = ""
                 if rel_dir == "ai-toolkit/datasets":
                     ds_url = f"/datasets/{quote(entry.name)}"
@@ -1395,72 +2483,288 @@ class Handler(BaseHTTPRequestHandler):
                         f'<a class="btn sm primary" href="/~{ds_url}" target="_top" '
                         f'onclick="return openInAitk({esc(json.dumps(ds_url))}, event)">AI Toolkit ↗</a>'
                     )
+                elif rel_dir == "ai-toolkit/output":
+                    aitk_btn = '<a class="btn sm primary" href="/runs">Run view</a>'
                 qsync_btn = ""
                 if primary_remote:
+                    is_run = rel_dir == "ai-toolkit/output" or entry_rel.startswith("ai-toolkit/output/")
+                    payload = {"csrf": csrf, "direction": "push", "local": entry_rel, "remote": primary_remote}
+                    if is_run:
+                        payload["skip_run_bloat"] = "1"
                     qsync_btn = (
                         f'<button type="button" class="sm" onclick=\'quickSync(this, '
-                        f'{esc(json.dumps({"csrf": csrf, "direction": "push", "local": entry_rel, "remote": primary_remote}))})\'>'
+                        f'{esc(json.dumps(payload))})\'>'
                         f'Push &rarr; {esc(primary_remote)}</button>'
                     )
                 rows.append(
-                    f'<tr><td class="name-cell"><span class="ico">{icon}</span><a href="/browse/{href}/"><strong>{esc(entry.name)}/</strong></a></td>'
+                    f'<tr data-name="{esc(entry.name.lower())}"><td class="name-cell"><span class="ico">{icon}</span><a href="/browse/{href}/"><strong>{esc(entry.name)}/</strong></a></td>'
                     f'<td class="num">folder</td><td class="date">{mtime}</td>'
                     f'<td class="act"><div class="act-row">{aitk_btn}{qsync_btn}'
                     f'<a class="btn sm" href="/zip/{href}">zip</a>'
-                    f'<a class="btn sm" href="/sync?path={quote(entry_rel)}">sync…</a></div></td></tr>'
+                    f'<a class="btn sm" href="/sync?path={quote(entry_rel)}">sync…</a>{del_btn}</div></td></tr>'
                 )
             else:
                 extra_btn = ""
                 low_name = entry.name.lower()
+                ext = Path(entry.name).suffix.lower()
+                name_link = f'<a href="/dl/{href}?inline=1">{esc(entry.name)}</a>'
                 if low_name.endswith(".zip"):
                     extra_btn = f'<a class="btn sm primary" href="/datasets/plan?path={quote(entry_rel)}">import dataset</a>'
                 elif low_name.endswith((".jpg", ".jpeg", ".png", ".webp")):
-                    extra_btn = f'<button type="button" class="sm" onclick="previewImg({esc(json.dumps(with_base("/dl/" + href + "?inline=1")))}, {esc(json.dumps(entry.name))})">preview</button>'
+                    g_idx = len(img_gallery)
+                    img_src = with_base("/dl/" + href + "?inline=1")
+                    cap_txt = ""
+                    txt_sib = entry.path.rsplit(".", 1)[0] + ".txt"
+                    if os.path.isfile(txt_sib):
+                        try:
+                            with open(txt_sib, "r", encoding="utf-8", errors="replace") as cfh:
+                                cap_txt = cfh.read(600).strip()
+                        except OSError:
+                            pass
+                    img_gallery.append({"src": img_src, "title": entry.name, "caption": cap_txt, "rel": entry_rel})
+                    name_link = f'<a href="/dl/{href}?inline=1" onclick="openImgIdx({g_idx});return false">{esc(entry.name)}</a>'
+                    extra_btn = f'<button type="button" class="sm" onclick="openImgIdx({g_idx})">preview</button>'
+                elif ext in EDITABLE_TEXT_EXTS:
+                    lbl = "view" if ext == ".log" else "edit"
+                    name_link = f'<a href="/dl/{href}?inline=1" onclick="openTextModal({esc(json.dumps(entry_rel))});return false">{esc(entry.name)}</a>'
+                    extra_btn = f'<button type="button" class="sm" onclick="openTextModal({esc(json.dumps(entry_rel))})">{lbl}</button>'
+                elif low_name.endswith((".safetensors", ".ckpt")) and primary_remote:
+                    extra_btn = (
+                        f'<button type="button" class="sm" onclick=\'quickSync(this, '
+                        f'{esc(json.dumps({"csrf": csrf, "direction": "push", "local": entry_rel, "remote": primary_remote}))})\'>'
+                        f'⬆ {esc(primary_remote)}</button>'
+                    )
                 rows.append(
-                    f'<tr><td class="name-cell"><span class="ico">{icon}</span><a href="/dl/{href}?inline=1">{esc(entry.name)}</a></td>'
+                    f'<tr data-name="{esc(entry.name.lower())}"><td class="name-cell"><span class="ico">{icon}</span>{name_link}</td>'
                     f'<td class="num">{human_size(stat.st_size)}</td><td class="date">{mtime}</td>'
-                    f'<td class="act"><div class="act-row">{extra_btn}<a class="btn sm" href="/dl/{href}">dl</a></div></td></tr>'
+                    f'<td class="act"><div class="act-row">{extra_btn}<a class="btn sm" href="/dl/{href}">dl</a>{del_btn}</div></td></tr>'
                 )
 
         if not rows:
             rows.append('<tr><td colspan="4" class="muted" style="padding:16px;text-align:center">Folder is empty.</td></tr>')
 
-        usage = shutil.disk_usage(target)
+        base_browse = f"/browse/{url_path(rel_dir)}/" if rel_dir else "/browse/"
+        sort_q = f"&sort={quote(sort_by)}" if sort_by != "name" else ""
+        pager_html = ""
+        if total_pages > 1:
+            prev_link = f'<a class="btn sm" href="{base_browse}?page={page_num - 1}{sort_q}">&larr; Prev</a>' if page_num > 1 else ""
+            next_link = f'<a class="btn sm" href="{base_browse}?page={page_num + 1}{sort_q}">Next &rarr;</a>' if page_num < total_pages else ""
+            start_i = (page_num - 1) * per_page + 1
+            end_i = min(total_entries, page_num * per_page)
+            pager_html = (
+                f'<div class="toolbar" style="margin-top:10px;margin-bottom:0">'
+                f'<span class="muted" style="font-size:12px">Showing {start_i}–{end_i} of {total_entries} items (page {page_num}/{total_pages})</span>'
+                f'<div class="spacer"></div>{prev_link}{next_link}</div>'
+            )
+
+        sort_pills = ""
+        if total_entries <= 500:
+            sort_pills = (
+                '<div class="pills">'
+                f'<a class="pill{" active" if sort_by == "name" else ""}" href="{base_browse}?sort=name">Name</a>'
+                f'<a class="pill{" active" if sort_by == "newest" else ""}" href="{base_browse}?sort=newest">Newest</a>'
+                f'<a class="pill{" active" if sort_by == "size" else ""}" href="{base_browse}?sort=size">Size</a>'
+                '</div>'
+            )
+
         folder_qsync = ""
         if primary_remote and rel_dir:
+            is_run_dir = rel_dir == "ai-toolkit/output" or rel_dir.startswith("ai-toolkit/output/")
+            q_payload = {"csrf": csrf, "direction": "push", "local": rel_dir, "remote": primary_remote}
+            if is_run_dir:
+                q_payload["skip_run_bloat"] = "1"
             folder_qsync = (
-                f'<button type="button" class="sm primary" onclick=\'quickSync(this, '
-                f'{esc(json.dumps({"csrf": csrf, "direction": "push", "local": rel_dir, "remote": primary_remote}))})\'>'
+                f'<button type="button" class="sm primary" onclick=\'quickSync(this, {esc(json.dumps(q_payload))})\'>'
                 f'Quick Push &rarr; {esc(primary_remote)}</button>'
             )
         body = f"""
 <div class="toolbar">
   <div class="crumbs">{"".join(crumbs)}</div>
-  <div class="pills" style="margin-left:8px">{"".join(jumps)}</div>
+  <div class="pills" style="margin-left:6px">{"".join(jumps)}</div>
   <div class="spacer"></div>
-  <span class="muted" style="font-size:12px">{human_size(usage.free)} free / {human_size(usage.total)}</span>
+  <input id="file-filter" placeholder="Filter page…" style="width:155px;padding:4px 8px;font-size:12px">
+  {sort_pills}
+  <label class="btn sm" style="margin:0;cursor:pointer">
+    ⬆ Upload
+    <input type="file" id="fb-upload-in" multiple style="display:none" onchange="window.uploadBrowseFiles(this.files)">
+  </label>
   {folder_qsync}
   <a class="btn sm" href="/zip/{url_path(rel_dir)}">Zip folder</a>
   <a class="btn sm" href="/sync?path={quote(rel_dir)}">Custom sync</a>
 </div>
+<div id="fb-up-bar" class="banner" style="display:none">
+  <span id="fb-up-txt" class="mono" style="font-size:12px">Uploading…</span>
+  <div style="display:flex;align-items:center;gap:8px;min-width:220px">
+    <div class="pbar" style="flex:1"><i id="fb-up-fill"></i></div>
+    <button type="button" class="sm danger" id="fb-up-cancel">Cancel</button>
+  </div>
+</div>
 <div class="table-wrap">
-  <table class="dense">
+  <table class="dense" id="files-tbl">
     <thead><tr><th>Name</th><th style="text-align:right">Size</th><th>Modified</th><th class="act">Actions</th></tr></thead>
     <tbody>{"".join(rows)}</tbody>
   </table>
 </div>
-<div class="modal-backdrop" id="img-modal" onclick="if(event.target===this)this.classList.remove('open')">
-  <div class="modal-box" style="width:auto;max-width:92vw">
-    <div class="modal-hdr"><h3 id="img-modal-title">Preview</h3><button type="button" class="sm" onclick="document.getElementById('img-modal').classList.remove('open')">✕</button></div>
-    <div class="modal-body" style="text-align:center"><img id="img-modal-el" style="max-width:86vw;max-height:76vh;border-radius:6px" alt=""></div>
+{pager_html}
+<div class="modal-backdrop" id="img-modal" onclick="if(event.target===this)closeImgModal()">
+  <div class="modal-box" style="width:94vw;max-width:1680px;height:92vh;max-height:92vh">
+    <div class="modal-hdr">
+      <h3 id="img-modal-title">Preview</h3>
+      <div class="act-row">
+        <button type="button" class="sm" onclick="stepImgModal(-1)">&larr; Prev</button>
+        <button type="button" class="sm" onclick="stepImgModal(1)">Next &rarr;</button>
+        <button type="button" class="sm" onclick="closeImgModal()">✕</button>
+      </div>
+    </div>
+    <div class="modal-body" style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:0;overflow:auto">
+      <img id="img-modal-el" style="max-width:100%;max-height:calc(92vh - 125px);object-fit:contain;border-radius:6px" alt="">
+      <div id="img-modal-cap" class="mono muted" style="margin-top:8px;width:100%;max-width:1100px;font-size:12px;white-space:pre-wrap;text-align:left"></div>
+    </div>
   </div>
 </div>
+{self._text_editor_modal_html(csrf)}
 <script>
-function previewImg(src, title) {{
-  document.getElementById('img-modal-title').textContent = title;
-  document.getElementById('img-modal-el').src = src;
-  document.getElementById('img-modal').classList.add('open');
-}}
+(function(){{
+  const CSRF = {json.dumps(csrf)};
+  const IMGS = {json.dumps(img_gallery)};
+  let curImg = 0;
+
+  const filt = document.getElementById('file-filter');
+  if (filt) {{
+    filt.addEventListener('input', () => {{
+      const q = filt.value.trim().toLowerCase();
+      document.querySelectorAll('#files-tbl tbody tr[data-name]').forEach(tr => {{
+        tr.style.display = (!q || tr.dataset.name.includes(q)) ? '' : 'none';
+      }});
+    }});
+  }}
+
+  window.openImgIdx = function(idx) {{
+    if (!IMGS.length) return;
+    curImg = (idx + IMGS.length) % IMGS.length;
+    const item = IMGS[curImg];
+    document.getElementById('img-modal-title').textContent = item.title + ' (' + (curImg + 1) + '/' + IMGS.length + ')';
+    document.getElementById('img-modal-el').src = item.src;
+    document.getElementById('img-modal-cap').textContent = item.caption || '';
+    document.getElementById('img-modal').classList.add('open');
+  }};
+  window.closeImgModal = function() {{ document.getElementById('img-modal').classList.remove('open'); }};
+  window.stepImgModal = function(d) {{ window.openImgIdx(curImg + d); }};
+
+  document.addEventListener('keydown', e => {{
+    const m = document.getElementById('img-modal');
+    if (!m.classList.contains('open')) return;
+    if (e.key === 'Escape') window.closeImgModal();
+    else if (e.key === 'ArrowLeft') window.stepImgModal(-1);
+    else if (e.key === 'ArrowRight') window.stepImgModal(1);
+  }});
+
+  window.deleteEntry = async function(btn, relPath) {{
+    if (!confirm('Delete "' + relPath + '" permanently from /workspace?')) return;
+    btn.disabled = true;
+    try {{
+      const body = new URLSearchParams({{ csrf: CSRF, path: relPath }});
+      const r = await fetch((window.HUB_BASE || '') + '/files/delete', {{
+        method: 'POST',
+        headers: {{ 'Accept': 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' }},
+        body: body.toString(),
+        credentials: 'same-origin'
+      }});
+      const d = await r.json();
+      if (!r.ok || d.error) {{ alert(d.error || 'Delete failed'); btn.disabled = false; return; }}
+      const tr = btn.closest('tr');
+      if (tr) tr.remove();
+    }} catch (err) {{
+      alert('Delete failed: ' + err);
+      btn.disabled = false;
+    }}
+  }};
+
+  const CUR_DIR = {json.dumps(rel_dir)};
+  function fmtB(b) {{
+    const u = ['B','KB','MB','GB']; let i = 0;
+    while (b >= 1024 && i < u.length - 1) {{ b /= 1024; i++; }}
+    return b.toFixed(i ? 1 : 0) + ' ' + u[i];
+  }}
+  window.uploadBrowseFiles = async function(fileList) {{
+    if (!fileList || !fileList.length) return;
+    const files = Array.from(fileList);
+    const barWrap = document.getElementById('fb-up-bar');
+    const txtEl = document.getElementById('fb-up-txt');
+    const fillEl = document.getElementById('fb-up-fill');
+    const cancelBtn = document.getElementById('fb-up-cancel');
+    const CHUNK_SIZE = 40 * 1024 * 1024;
+    let aborted = false;
+    let curXhr = null;
+    let curId = '';
+
+    barWrap.style.display = 'flex';
+    cancelBtn.onclick = function() {{
+      aborted = true;
+      if (curXhr) curXhr.abort();
+      if (curId) {{
+        fetch((window.HUB_BASE || '') + '/files/upload-chunk?id=' + curId + '&abort=1', {{
+          method: 'POST', headers: {{ 'X-CSRF-Token': CSRF }}, credentials: 'same-origin'
+        }}).catch(() => {{}});
+      }}
+      barWrap.style.display = 'none';
+    }};
+
+    try {{
+      for (let fi = 0; fi < files.length; fi++) {{
+        if (aborted) return;
+        const file = files[fi];
+        const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+        curId = Array.from(crypto.getRandomValues(new Uint8Array(6))).map(b => b.toString(16).padStart(2, '0')).join('');
+        const t0 = Date.now();
+        for (let ci = 0; ci < totalChunks; ci++) {{
+          if (aborted) return;
+          const start = ci * CHUNK_SIZE;
+          const end = Math.min(file.size, start + CHUNK_SIZE);
+          const blob = file.slice(start, end);
+          const qs = new URLSearchParams({{
+            id: curId, index: String(ci), total: String(totalChunks), dir: CUR_DIR, filename: file.name
+          }});
+          await new Promise((resolve, reject) => {{
+            const xhr = new XMLHttpRequest();
+            curXhr = xhr;
+            xhr.upload.onprogress = function(e) {{
+              const loaded = start + (e.lengthComputable ? e.loaded : 0);
+              const pct = file.size > 0 ? Math.min(100, Math.round((loaded / file.size) * 100)) : 100;
+              const spd = loaded / Math.max(0.2, (Date.now() - t0) / 1000);
+              fillEl.style.width = pct + '%';
+              txtEl.textContent = '(' + (fi + 1) + '/' + files.length + ') ' + file.name + ' · ' + pct + '% · ' + fmtB(loaded) + '/' + fmtB(file.size) + ' · ' + fmtB(spd) + '/s';
+            }};
+            xhr.onload = function() {{
+              if (xhr.status >= 200 && xhr.status < 300) {{
+                try {{
+                  const d = JSON.parse(xhr.responseText);
+                  if (d.error) return reject(new Error(d.error));
+                  return resolve(d);
+                }} catch (e) {{ return reject(new Error('Invalid response')); }}
+              }}
+              reject(new Error('HTTP ' + xhr.status));
+            }};
+            xhr.onerror = () => reject(new Error('Network error'));
+            xhr.onabort = () => reject(new Error('Cancelled'));
+            xhr.open('POST', (window.HUB_BASE || '') + '/files/upload-chunk?' + qs.toString(), true);
+            xhr.setRequestHeader('Accept', 'application/json');
+            xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+            xhr.setRequestHeader('X-CSRF-Token', CSRF);
+            xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+            xhr.send(blob);
+          }});
+        }}
+      }}
+      location.reload();
+    }} catch (err) {{
+      if (!aborted) alert('Upload failed: ' + (err.message || err));
+      barWrap.style.display = 'none';
+    }} finally {{
+      document.getElementById('fb-upload-in').value = '';
+    }}
+  }};
+}})();
 </script>
 """
         self.send_html(self.page(rel_dir or "Files", body, session, active_nav="files", embed=embed))
@@ -1532,11 +2836,20 @@ function previewImg(src, title) {{
         self.end_headers()
         self.close_connection = True
 
+        skip_file_names = {"optimizer.pt", "pid.txt", ".ds_store", "thumbs.db"}
         with zipfile.ZipFile(StreamWriter(self.wfile), "w", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
             for dirpath, dirnames, filenames in os.walk(target):
-                dirnames.sort()
+                dirnames[:] = sorted(d for d in dirnames if d not in CACHE_DIR_NAMES and d not in (".uploads", ".exports"))
                 current = Path(dirpath)
                 for name in sorted(filenames):
+                    low = name.lower()
+                    if (
+                        low in skip_file_names
+                        or (low.startswith("optimizer_") and low.endswith(".pt"))
+                        or low.startswith(".aitk_size.")
+                        or low.endswith((".db-wal", ".db-shm", ".db-journal"))
+                    ):
+                        continue
                     file_path = current / name
                     real = resolve_rel(rel_of(file_path))
                     if real is None or not real.is_file():
@@ -1549,7 +2862,7 @@ function previewImg(src, title) {{
 
     # ---------------------------------------------------------------- sync & status
 
-    def sync_page(self, session: str, local_path: str, message: str, embed: bool = False, open_remotes: bool = False, focus_job: str = ""):
+    def sync_page(self, session: str, local_path: str, message: str, embed: bool = False, open_remotes: bool = False, open_env: bool = False, focus_job: str = ""):
         csrf = csrf_for(session)
         rem_details = remotes.remote_details()
         primary = rem_details[0]["name"] if rem_details else ""
@@ -1572,12 +2885,13 @@ function previewImg(src, title) {{
 <div class="toolbar">
   <strong style="color:#fff">Quick Sync</strong>
   <select id="qs-remote" style="min-width:190px">{rem_select_opts}</select>
-  <button type="button" class="sm primary" onclick="runPresetSync('push','ai-toolkit/output',this)" {"disabled" if not rem_details else ""}>⬆ Push Output Runs</button>
-  <button type="button" class="sm" onclick="runPresetSync('push','ai-toolkit/datasets',this)" {"disabled" if not rem_details else ""}>⬆ Push Datasets</button>
-  <button type="button" class="sm" onclick="runPresetSync('pull','ai-toolkit/datasets',this)" {"disabled" if not rem_details else ""}>⬇ Pull Datasets</button>
-  <button type="button" class="sm" onclick="runPresetSync('push','ai-toolkit/config',this)" {"disabled" if not rem_details else ""}>⬆ Push Configs</button>
+  <button type="button" class="sm primary" onclick="runPresetSync('push','ai-toolkit/output',this,{{skip_run_bloat:'1',include_configs:'1'}})" {"disabled" if not rem_details else ""}>⬆ Backup Runs</button>
+  <button type="button" class="sm primary" onclick="runBundleZipSync(this)" {"disabled" if not rem_details else ""}>📦 Zip &amp; Push Datasets</button>
+  <button type="button" class="sm" onclick="runPullDatasetZips(this)" {"disabled" if not rem_details else ""}>⬇ Pull Dataset Zips</button>
+  <button type="button" class="sm" onclick="runPresetSync('push','ai-toolkit/datasets',this)" {"disabled" if not rem_details else ""}>⬆ Push Dataset Folders</button>
   <div class="spacer"></div>
-  <button type="button" class="sm accent pill" onclick="openRemotesModal()">⚙ Manage Remotes (<span id="rem-count">{len(rem_details)}</span>)</button>
+  <button type="button" class="sm pill" onclick="window.openEnvModal()">⚙ Env Config</button>
+  <button type="button" class="sm accent pill" onclick="openRemotesModal()">☁ Remotes (<span id="rem-count">{len(rem_details)}</span>)</button>
 </div>
 
 <div class="card">
@@ -1618,6 +2932,20 @@ function previewImg(src, title) {{
       </div>
       <div class="field"><span class="lbl">&nbsp;</span>
         <button class="primary" type="submit" id="cs-submit" {"disabled" if not rem_details else ""}>Start Transfer</button>
+      </div>
+    </div>
+    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin-top:10px;padding-top:10px;border-top:1px solid var(--border)">
+      <label class="inline" style="margin:0">
+        <input type="checkbox" name="skip_caches" value="1" checked>
+        Skip cache &amp; temp files
+      </label>
+      <label class="inline" style="margin:0">
+        <input type="checkbox" name="skip_run_bloat" value="1" checked>
+        Skip <code>optimizer.pt</code>
+      </label>
+      <div style="display:flex;align-items:center;gap:6px;flex:1 1 260px">
+        <span class="muted" style="font-size:11.5px;white-space:nowrap">Exclude:</span>
+        <input name="excludes" id="cs-excludes" style="flex:1;padding:4px 8px;font-size:12px" class="mono" placeholder="logs, *.pt">
       </div>
     </div>
   </form>
@@ -1663,6 +2991,7 @@ function previewImg(src, title) {{
 </div>
 
 {render_remotes_modal(csrf)}
+{render_env_modal(csrf)}
 
 <script>
 (function(){{
@@ -1706,10 +3035,22 @@ function previewImg(src, title) {{
     syncDerivedPath();
   }};
 
-  window.runPresetSync = function(dir, localRel, btn) {{
+  window.runPresetSync = function(dir, localRel, btn, extra) {{
     const rem = qsRemote.value;
     if (!rem) {{ openRemotesModal(); return; }}
-    window.quickSync(btn, {{ csrf: CSRF, direction: dir, local: localRel, remote: rem }});
+    window.quickSync(btn, Object.assign({{ csrf: CSRF, direction: dir, local: localRel, remote: rem }}, extra || {{}}));
+  }};
+
+  window.runBundleZipSync = function(btn) {{
+    const rem = qsRemote.value;
+    if (!rem) {{ openRemotesModal(); return; }}
+    window.hubPost(btn, '/sync/datasets-bundle', {{ csrf: CSRF, remote: rem }});
+  }};
+
+  window.runPullDatasetZips = function(btn) {{
+    const rem = qsRemote.value;
+    if (!rem) {{ openRemotesModal(); return; }}
+    window.hubPost(btn, '/datasets/pull-zips', {{ csrf: CSRF, remote: rem }});
   }};
 
   window.onRemotesUpdated = function(list) {{
@@ -1720,7 +3061,7 @@ function previewImg(src, title) {{
       : '<option value="">— configure a remote first —</option>';
     qsRemote.innerHTML = opts;
     csRemote.innerHTML = opts;
-    document.querySelectorAll('.toolbar button[onclick^="runPresetSync"], #cs-submit').forEach(b => b.disabled = !REMOTES.length);
+    document.querySelectorAll('.toolbar button[onclick^="runPresetSync"], .toolbar button[onclick^="runBundleZipSync"], .toolbar button[onclick^="runPullDatasetZips"], #cs-submit').forEach(b => b.disabled = !REMOTES.length);
     rpathManual = false;
     syncDerivedPath();
   }};
@@ -1889,12 +3230,24 @@ function previewImg(src, title) {{
   pollLogs();
   setInterval(pollLogs, 2000);
   if ({json.dumps(open_remotes)}) window.openRemotesModal();
+  if ({json.dumps(open_env)}) window.openEnvModal();
 }})();
 </script>
 """
         self.send_html(self.page("Sync & Status", body, session, active_nav="sync", embed=embed))
 
-    def _launch_rclone_transfer(self, mode: str, direction: str, remote: str, remote_path: str, local_rel: str) -> tuple[dict | None, str | None]:
+    def _launch_rclone_transfer(
+        self,
+        mode: str,
+        direction: str,
+        remote: str,
+        remote_path: str,
+        local_rel: str,
+        skip_caches: bool = True,
+        skip_run_bloat: bool = False,
+        extra_excludes: str = "",
+        include_configs: bool = False,
+    ) -> tuple[dict | None, str | None]:
         if mode not in ("copy", "sync") or direction not in ("push", "pull"):
             return None, "Invalid mode or direction."
         if not REMOTE_NAME_RE.match(remote) or remote not in list_remotes():
@@ -1910,11 +3263,65 @@ function previewImg(src, title) {{
         rbin = remotes.rclone_bin()
         remote_spec = f"{remote}:{remote_path}"
         src, dst = (str(local), remote_spec) if direction == "push" else (remote_spec, str(local))
-        if direction == "push" and local.is_file():
+        is_single_file = direction == "push" and local.is_file()
+        if is_single_file:
             cmd = [rbin, "copyto", src, f"{remote}:{remote_path or local.name}"]
         else:
             cmd = [rbin, mode, src, dst]
-        cmd += remotes.transfer_flags(remote) + ["--stats", "2s", "--stats-one-line", "--stats-log-level", "NOTICE"]
+        cmd += remotes.transfer_flags(remote)
+        if not is_single_file:
+            cmd += remotes.exclude_flags(
+                skip_caches=skip_caches,
+                skip_run_bloat=skip_run_bloat,
+                extra_excludes=extra_excludes,
+            )
+        stats_flags = ["--stats", "2s", "--stats-one-line", "--stats-log-level", "NOTICE"]
+        cmd += stats_flags
+
+        if direction == "push" and include_configs and not is_single_file:
+            def run_with_configs(ctx):
+                ctx.run(cmd)
+                # Also back up saved job configs (`ai-toolkit/config/`, skipping upstream `examples/`)
+                # and sample control reference images (`ai-toolkit/data/images/`)
+                cfg_dir = ROOT / "ai-toolkit" / "config"
+                if cfg_dir.is_dir():
+                    cfg_dst = f"{remote}:{remotes.remote_subpath(remote, 'ai-toolkit/config')}"
+                    cfg_cmd = (
+                        [rbin, "copy", str(cfg_dir), cfg_dst]
+                        + remotes.transfer_flags(remote)
+                        + remotes.exclude_flags(skip_caches=True, extra_excludes="examples")
+                        + stats_flags
+                    )
+                    ctx.run(cfg_cmd)
+                data_imgs = ROOT / "ai-toolkit" / "data" / "images"
+                if data_imgs.is_dir():
+                    data_dst = f"{remote}:{remotes.remote_subpath(remote, 'ai-toolkit/data/images')}"
+                    data_cmd = (
+                        [rbin, "copy", str(data_imgs), data_dst]
+                        + remotes.transfer_flags(remote)
+                        + remotes.exclude_flags(skip_caches=True)
+                        + stats_flags
+                    )
+                    ctx.run(data_cmd)
+                db_src = aitk_db_path()
+                if db_src.is_file():
+                    tmp_db = Path(f"/tmp/aitk_db_backup_{secrets.token_hex(4)}.db")
+                    try:
+                        with contextlib.closing(sqlite3.connect(f"file:{db_src.resolve()}?mode=ro", uri=True, timeout=5)) as sconn:
+                            with contextlib.closing(sqlite3.connect(str(tmp_db))) as dconn:
+                                sconn.backup(dconn)
+                                # Redact HF_TOKEN from cloud-backed DB snapshot for safety
+                                dconn.execute("DELETE FROM Settings WHERE key LIKE '%TOKEN%' OR key LIKE '%KEY%'")
+                                dconn.commit()
+                        db_dst = f"{remote}:{remotes.remote_subpath(remote, 'ai-toolkit/aitk_db_jobs.sqlite')}"
+                        ctx.run([rbin, "copyto", str(tmp_db), db_dst] + stats_flags)
+                    except sqlite3.Error as exc:
+                        ctx.log(f"note: skipped sqlite job snapshot ({exc})")
+                    finally:
+                        tmp_db.unlink(missing_ok=True)
+
+            job_id = start_job("sync", f"backup {local_rel} + configs -> {remote_spec}", run_with_configs)
+            return serialize_job(JOBS[job_id]), None
 
         job_id = start_job("sync", f"{mode} {cmd[2]} -> {cmd[3]}", cmd)
         return serialize_job(JOBS[job_id]), None
@@ -1925,9 +3332,21 @@ function previewImg(src, title) {{
         remote = form.get("remote", "").strip().rstrip(":")
         local_rel = form.get("local", "").strip()
         remote_path = form.get("remote_path", "").strip().lstrip("/")
+        skip_caches = form.get("skip_caches") == "1"
+        skip_run_bloat = form.get("skip_run_bloat") == "1"
+        extra_excludes = form.get("excludes", "").strip()
         if not remote_path and remote:
             remote_path = remotes.remote_subpath(remote, local_rel)
-        job_dict, err = self._launch_rclone_transfer(mode, direction, remote, remote_path, local_rel)
+        job_dict, err = self._launch_rclone_transfer(
+            mode,
+            direction,
+            remote,
+            remote_path,
+            local_rel,
+            skip_caches=skip_caches,
+            skip_run_bloat=skip_run_bloat,
+            extra_excludes=extra_excludes,
+        )
         if err:
             if self.wants_json():
                 return self.send_json({"error": err}, 400)
@@ -1939,6 +3358,11 @@ function previewImg(src, title) {{
     def quick_sync(self, form: dict[str, str], session: str):
         direction = form.get("direction", "push")
         local_rel = form.get("local", "ai-toolkit/output").strip()
+        extra_excludes = form.get("excludes", "").strip()
+        skip_caches = form.get("skip_caches", "1") != "0"
+        is_output = local_rel == "ai-toolkit/output" or local_rel.startswith("ai-toolkit/output/")
+        skip_run_bloat = form.get("skip_run_bloat", "1" if is_output else "0") == "1"
+        include_configs = form.get("include_configs", "1" if local_rel == "ai-toolkit/output" else "0") == "1"
         rem_list = list_remotes()
         remote = form.get("remote", "").strip().rstrip(":") or (rem_list[0] if rem_list else "")
         if not remote:
@@ -1948,10 +3372,157 @@ function previewImg(src, title) {{
             target = resolve_rel(local_rel)
             if target is not None and not target.exists():
                 target.mkdir(parents=True, exist_ok=True)
-        job_dict, err = self._launch_rclone_transfer("copy", direction, remote, remote_path, local_rel)
+        job_dict, err = self._launch_rclone_transfer(
+            "copy",
+            direction,
+            remote,
+            remote_path,
+            local_rel,
+            skip_caches=skip_caches,
+            skip_run_bloat=skip_run_bloat,
+            extra_excludes=extra_excludes,
+            include_configs=include_configs,
+        )
         if err:
             return self.send_json({"error": err}, 400)
         self.send_json({"ok": True, "job": job_dict})
+
+    def _primary_datasets(self, root: Path) -> list[tuple[str, list[str], str | None]]:
+        """Group sibling `<name>_control*` and `<name>_mask` folders under their primary dataset."""
+        all_names = dataset_export.list_datasets(root)
+        name_set = set(all_names)
+        consumed: set[str] = set()
+        for n in all_names:
+            m = re.match(r"^(.+?)(?:_control(?:_\d+)?|_mask)$", n)
+            if m and m.group(1) in name_set:
+                consumed.add(n)
+        groups: list[tuple[str, list[str], str | None]] = []
+        for n in all_names:
+            if n in consumed:
+                continue
+            ctrls, mask = dataset_export.companions(root, n)
+            groups.append((n, ctrls, mask))
+        return groups
+
+    def dataset_zip_sync(self, form: dict[str, str], session: str):
+        """Pack one dataset (+ any companion _control/_mask folders) into a portable zip and upload as a single stream."""
+        name = form.get("name", "").strip()
+        rem_list = list_remotes()
+        remote = form.get("remote", "").strip().rstrip(":") or (rem_list[0] if rem_list else "")
+        if not remote or not REMOTE_NAME_RE.match(remote) or remote not in rem_list:
+            return self.send_json({"error": "Configure a cloud remote first."}, 400)
+        root = datasets.datasets_root()
+        avail = set(dataset_export.list_datasets(root))
+        if name not in avail:
+            return self.send_json({"error": f"Dataset '{name}' not found."}, 404)
+        ctrls, mask = dataset_export.companions(root, name)
+        tmp_dir = ROOT / ".exports"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        remote_dir = remotes.remote_subpath(remote, "ai-toolkit/datasets")
+        target_spec = f"{remote}:{remote_dir + '/' if remote_dir else ''}{name}.zip"
+
+        def work(ctx):
+            ctx.log(f"scanning {name} (+ companions) on {root}…")
+            plan = dataset_export.plan_export(root, name, ctrls, mask, compute_bytes=False)
+            if plan.errors:
+                raise RuntimeError("; ".join(plan.errors))
+            tmp = tmp_dir / f"{secrets.token_hex(4)}-{name}.zip"
+            try:
+                comp_note = f" + {', '.join(ctrls + ([mask] if mask else []))}" if (ctrls or mask) else ""
+                ctx.log(f"packing {name}{comp_note} ({len(plan.entries)} clean files, skipping caches) -> {tmp.name}")
+                dataset_export.write_zip(plan, tmp, ctx.cancelled, ctx.log)
+                ctx.run(
+                    [remotes.rclone_bin(), "copyto", str(tmp), target_spec]
+                    + remotes.transfer_flags(remote)
+                    + ["--stats", "2s", "--stats-one-line", "--stats-log-level", "NOTICE"]
+                )
+            finally:
+                tmp.unlink(missing_ok=True)
+            ctx.log(f"uploaded {target_spec}")
+
+        job_id = start_job("sync", f"zip & push {name}.zip -> {target_spec}", work)
+        self.send_json({"ok": True, "job": serialize_job(JOBS[job_id])})
+
+    def datasets_bundle_sync(self, form: dict[str, str], session: str):
+        """Pack every primary dataset (+ companions) into clean portable `<name>.zip` archives and upload to remote."""
+        rem_list = list_remotes()
+        remote = form.get("remote", "").strip().rstrip(":") or (rem_list[0] if rem_list else "")
+        if not remote or not REMOTE_NAME_RE.match(remote) or remote not in rem_list:
+            return self.send_json({"error": "Configure a cloud remote first."}, 400)
+        root = datasets.datasets_root()
+        groups = self._primary_datasets(root)
+        if not groups:
+            return self.send_json({"error": f"No datasets found in {root}."}, 400)
+        remote_dir = remotes.remote_subpath(remote, "ai-toolkit/datasets")
+        tmp_dir = ROOT / ".exports"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+
+        def work(ctx):
+            for idx, (name, ctrls, mask) in enumerate(groups, start=1):
+                if ctx.cancelled():
+                    raise datasets.ImportCancelled()
+                plan = dataset_export.plan_export(root, name, ctrls, mask, compute_bytes=False)
+                if plan.errors:
+                    ctx.log(f"skipping {name}: {'; '.join(plan.errors)}")
+                    continue
+                target_spec = f"{remote}:{remote_dir + '/' if remote_dir else ''}{name}.zip"
+                tmp = tmp_dir / f"{secrets.token_hex(4)}-{name}.zip"
+                try:
+                    ctx.log(f"[{idx}/{len(groups)}] packing {name}.zip ({len(plan.entries)} files)")
+                    dataset_export.write_zip(plan, tmp, ctx.cancelled, ctx.log)
+                    ctx.run(
+                        [remotes.rclone_bin(), "copyto", str(tmp), target_spec]
+                        + remotes.transfer_flags(remote)
+                        + ["--stats", "2s", "--stats-one-line", "--stats-log-level", "NOTICE"]
+                    )
+                finally:
+                    tmp.unlink(missing_ok=True)
+            ctx.log(f"finished uploading {len(groups)} dataset archive(s) to {remote}:{remote_dir}")
+
+        job_id = start_job("sync", f"zip & push {len(groups)} dataset(s) -> {remote}:{remote_dir}", work)
+        self.send_json({"ok": True, "job": serialize_job(JOBS[job_id])})
+
+    def datasets_pull_zips(self, form: dict[str, str], session: str):
+        """Pull `*.zip` dataset archives from remote into `/workspace/.uploads` and auto-import any unambiguous datasets."""
+        rem_list = list_remotes()
+        remote = form.get("remote", "").strip().rstrip(":") or (rem_list[0] if rem_list else "")
+        if not remote or not REMOTE_NAME_RE.match(remote) or remote not in rem_list:
+            return self.send_json({"error": "Configure a cloud remote first."}, 400)
+        remote_dir = form.get("remote_path", "").strip().strip("/") or remotes.remote_subpath(remote, "ai-toolkit/datasets")
+        auto_extract = form.get("auto_import", "1") != "0"
+        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        root = datasets.datasets_root()
+
+        def work(ctx):
+            src = f"{remote}:{remote_dir}"
+            ctx.run(
+                [remotes.rclone_bin(), "copy", src, str(UPLOAD_DIR), "--include", "*.zip", "--max-depth", "1"]
+                + remotes.transfer_flags(remote)
+                + ["--stats", "2s", "--stats-one-line", "--stats-log-level", "NOTICE"]
+            )
+            pulled = sorted(p for p in UPLOAD_DIR.glob("*.zip") if not p.name.startswith(".part-"))
+            if not pulled:
+                ctx.log(f"no top-level *.zip archives found in {src} (use Pull Dataset Folders if stored unpacked)")
+                return
+            if not auto_extract:
+                ctx.log(f"staged {len(pulled)} zip(s) in {UPLOAD_DIR}")
+                return
+            for zpath in pulled:
+                if ctx.cancelled():
+                    raise datasets.ImportCancelled()
+                ds_name = re.sub(r"^[0-9a-f]{8}-", "", zpath.stem)
+                plan = datasets.analyze(zpath, ds_name, mode="auto", merge=True, root=root)
+                if plan.errors:
+                    ctx.log(f"kept {zpath.name} in Staged Uploads for manual review: {'; '.join(plan.errors)}")
+                    continue
+                ctx.log(f"importing {zpath.name} -> {plan.name} ({plan.mode})")
+                datasets.execute(plan, root, ctx.log, ctx.cancelled)
+                zpath.unlink(missing_ok=True)
+                ctx.job["result_dataset"] = plan.name
+            ctx.log("done")
+
+        job_id = start_job("dataset", f"pull & import dataset zips <- {remote}:{remote_dir}", work)
+        self.send_json({"ok": True, "job": serialize_job(JOBS[job_id])})
 
     def service_restart(self, form: dict[str, str]):
         svc = form.get("service", "").strip()
@@ -2152,6 +3723,34 @@ function previewImg(src, title) {{
             return self._remotes_reply(session, error=f"Saved {name}, but reachability check failed: {error}", status=400)
         return self._remotes_reply(session, message=f"Saved {name} (default dir: {remotes.default_dir_for(name) or '/'}) — reachable.")
 
+    def remotes_export(self):
+        data = remotes.read_raw().encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Disposition", "attachment; filename=\"rclone.conf\"")
+        self.send_header("Content-Length", str(len(data)))
+        self.security_headers()
+        self.end_headers()
+        self.wfile.write(data)
+
+    def env_save(self, session: str):
+        lists = getattr(self, "form_lists", {})
+        keys = lists.get("env_key", [])
+        vals = lists.get("env_val", [])
+        entries: dict[str, str] = {}
+        for k, v in zip(keys, vals):
+            if k.strip():
+                entries[k.strip()] = v
+        try:
+            saved = write_env_overrides(entries)
+        except (ValueError, OSError) as exc:
+            return self.send_json({"error": str(exc)}, 400)
+        payload = get_env_config_payload()
+        payload["ok"] = True
+        payload["csrf"] = csrf_for(session)
+        payload["message"] = f"Saved {len(saved)} variable{'s' if len(saved) != 1 else ''} to {ENV_JSON_FILE}"
+        return self.send_json(payload)
+
     # ---------------------------------------------------------------- pod
 
     def pod_page(self, session: str, message: str, embed: bool = False):
@@ -2218,11 +3817,14 @@ function previewImg(src, title) {{
         rem_details = remotes.remote_details()
         primary_remote = rem_details[0]["name"] if rem_details else ""
 
-        pending = sorted(UPLOAD_DIR.glob("*.zip")) if UPLOAD_DIR.is_dir() else []
+        pending = sorted(p for p in UPLOAD_DIR.glob("*.zip") if not p.name.startswith(".part-")) if UPLOAD_DIR.is_dir() else []
         pending_rows = "".join(
             f'<tr><td class="name-cell"><span class="ico">📦</span>{esc(p.name)}</td>'
             f'<td class="num">{human_size(p.stat().st_size)}</td>'
-            f'<td class="act"><a class="btn sm primary" href="/datasets/plan?path={quote(rel_of(p))}">Review &amp; Import</a></td></tr>'
+            f'<td class="act"><div class="act-row">'
+            f'<a class="btn sm primary" href="/datasets/plan?path={quote(rel_of(p))}">Review &amp; Import</a>'
+            f'<button type="button" class="sm danger" onclick="discardStaged(this, {esc(json.dumps(rel_of(p)))})">Discard</button>'
+            f'</div></td></tr>'
             for p in pending
         )
         pending_card = ""
@@ -2232,25 +3834,50 @@ function previewImg(src, title) {{
                 f'<div class="table-wrap"><table class="dense"><tbody>{pending_rows}</tbody></table></div></div>'
             )
 
-        existing = []
-        if root.is_dir():
-            existing = sorted(d for d in root.iterdir() if d.is_dir() and not d.name.startswith("."))
         inside = root == ROOT or root.is_relative_to(ROOT)
+        primary_groups = self._primary_datasets(root) if root.is_dir() else []
+
+        def _fast_count_dir(dpath: Path) -> tuple[int, list[str]]:
+            f_cnt = 0
+            caches: list[str] = []
+            try:
+                with os.scandir(dpath) as ds_it:
+                    for entry in ds_it:
+                        if entry.name in CACHE_DIR_NAMES and entry.is_dir(follow_symlinks=False):
+                            caches.append(entry.name)
+                        elif not entry.name.startswith(".") and entry.is_file(follow_symlinks=False):
+                            f_cnt += 1
+            except OSError:
+                pass
+            return f_cnt, sorted(caches)
 
         existing_rows = []
-        for d in existing:
-            try:
-                file_count = sum(1 for x in d.iterdir() if x.is_file() and not x.name.startswith("."))
-            except OSError:
-                file_count = 0
-            ds_url = f"/datasets/{quote(d.name)}"
-            browse_link = f'<a href="/browse/{url_path(rel_of(d))}/"><strong>{esc(d.name)}</strong></a>' if inside else f"<strong>{esc(d.name)}</strong>"
+        for ds_name, comp_ctrls, comp_mask in primary_groups:
+            d = root / ds_name
+            file_count, found_caches = _fast_count_dir(d)
+            companions = comp_ctrls + ([comp_mask] if comp_mask else [])
+            comp_badges = []
+            for cname in companions:
+                c_cnt, c_caches = _fast_count_dir(root / cname)
+                for cc in c_caches:
+                    if cc not in found_caches:
+                        found_caches.append(cc)
+                c_href = f'/browse/{url_path(rel_of(root / cname))}/' if inside else "#"
+                comp_badges.append(f'<a class="badge" href="{c_href}">+ {esc(cname)} ({c_cnt})</a>')
+            comp_html = (" " + " ".join(comp_badges)) if comp_badges else ""
+            ds_url = f"/datasets/{quote(ds_name)}"
+            browse_link = (
+                f'<a href="/browse/{url_path(rel_of(d))}/"><strong>{esc(ds_name)}</strong></a>{comp_html}'
+                if inside
+                else f"<strong>{esc(ds_name)}</strong>{comp_html}"
+            )
             qsync_btn = ""
             if primary_remote and inside:
                 qsync_btn = (
-                    f'<button type="button" class="sm" onclick=\'quickSync(this, '
-                    f'{esc(json.dumps({"csrf": csrf, "direction": "push", "local": rel_of(d), "remote": primary_remote}))})\'>'
-                    f'Push &rarr; {esc(primary_remote)}</button>'
+                    f'<button type="button" class="sm" '
+                    f'onclick=\'hubPost(this, "/sync/dataset-zip", '
+                    f'{esc(json.dumps({"csrf": csrf, "name": ds_name, "remote": primary_remote}))})\'>'
+                    f'📦 Zip &rarr; {esc(primary_remote)}</button>'
                 )
             existing_rows.append(
                 f'<tr><td class="name-cell"><span class="ico">🗂️</span>{browse_link}</td>'
@@ -2259,28 +3886,34 @@ function previewImg(src, title) {{
                 f'<a class="btn sm primary" href="/~{ds_url}" target="_top" onclick="return openInAitk({esc(json.dumps(ds_url))}, event)">Open in AI Toolkit ↗</a>'
                 f'{qsync_btn}'
                 + (f'<a class="btn sm" href="/browse/{url_path(rel_of(d))}/">Files</a>' if inside else "")
-                + f'<a class="btn sm" href="/datasets/export?name={quote(d.name)}">Export zip</a>'
+                + f'<a class="btn sm" href="/datasets/export?name={quote(ds_name)}">Export zip</a>'
                 f'</div></td></tr>'
             )
         existing_html = (
-            f'<div class="table-wrap"><table class="dense"><thead><tr><th>Dataset</th><th style="text-align:right">Items</th><th class="act">Actions</th></tr></thead>'
+            f'<div class="table-wrap"><table class="dense"><thead><tr><th>Dataset (+ Companions)</th><th style="text-align:right">Target Files</th><th class="act">Actions</th></tr></thead>'
             f'<tbody>{"".join(existing_rows)}</tbody></table></div>'
             if existing_rows
             else '<p class="muted" style="margin:0">No datasets in <code>' + esc(root) + '</code> yet — upload a zip above or pull from a cloud remote.</p>'
         )
 
         with JOBS_LOCK:
-            ds_jobs = sorted((j for j in JOBS.values() if j["kind"] == "dataset"), key=lambda j: j["started"], reverse=True)
+            ds_jobs = sorted((j for j in JOBS.values() if j["kind"] in ("dataset", "sync") and "dataset" in j["summary"].lower()), key=lambda j: j["started"], reverse=True)[:15]
         jobs_card = ""
         if ds_jobs:
-            jobs_card = f'<div class="card"><h3 class="card-title" style="margin-bottom:10px">Recent Dataset Imports &amp; Exports</h3>{self.jobs_table(ds_jobs, "Operation", "None yet.")}</div>'
+            jobs_card = f'<div class="card"><h3 class="card-title" style="margin-bottom:10px">Recent Dataset Imports &amp; Cloud Archives</h3>{self.jobs_table(ds_jobs, "Operation", "None yet.")}</div>'
 
         pull_btn = ""
+        push_all_btn = ""
         if primary_remote:
+            push_all_btn = (
+                f'<button type="button" class="sm primary" onclick=\'hubPost(this, "/sync/datasets-bundle", '
+                f'{esc(json.dumps({"csrf": csrf, "remote": primary_remote}))})\'>'
+                f'📦 Zip &amp; Push All &rarr; {esc(primary_remote)}</button>'
+            )
             pull_btn = (
-                f'<button type="button" class="sm" onclick=\'quickSync(this, '
-                f'{esc(json.dumps({"csrf": csrf, "direction": "pull", "local": "ai-toolkit/datasets", "remote": primary_remote}))})\'>'
-                f'⬇ Pull Datasets from {esc(primary_remote)}</button>'
+                f'<button type="button" class="sm" onclick=\'hubPost(this, "/datasets/pull-zips", '
+                f'{esc(json.dumps({"csrf": csrf, "remote": primary_remote}))})\'>'
+                f'⬇ Pull &amp; Import Zips ({esc(primary_remote)})</button>'
             )
 
         msg = f'<div class="banner">{message}</div>' if message else ""
@@ -2289,6 +3922,7 @@ function previewImg(src, title) {{
   <div class="card-head">
     <h3 class="card-title">Upload &amp; Analyze Dataset Zip</h3>
     <div class="act-row">
+      {push_all_btn}
       {pull_btn}
       <a class="btn sm" href="/~/datasets" target="_top" onclick="return openInAitk('/datasets', event)">All Datasets in AI Toolkit ↗</a>
     </div>
@@ -2327,7 +3961,7 @@ function previewImg(src, title) {{
 <div class="card">
   <div class="card-head">
     <h3 class="card-title">Datasets in <code>{esc(root)}</code></h3>
-    <span class="muted" style="font-size:12px">{len(existing)} folder(s)</span>
+    <span class="muted" style="font-size:12px">{len(primary_groups)} dataset(s)</span>
   </div>
   {existing_html}
 </div>
@@ -2365,7 +3999,7 @@ function previewImg(src, title) {{
     return b.toFixed(i ? 1 : 0) + ' ' + u[i];
   }}
 
-  form.addEventListener('submit', function(ev) {{
+  form.addEventListener('submit', async function(ev) {{
     if (!window.XMLHttpRequest || !fileIn.files || !fileIn.files.length) return;
     ev.preventDefault();
     const wrap = document.getElementById('ds-prog-wrap');
@@ -2376,9 +4010,14 @@ function previewImg(src, title) {{
     const cancelBtn = document.getElementById('ds-cancel-btn');
 
     const file = fileIn.files[0];
-    const fd = new FormData(form);
-    const xhr = new XMLHttpRequest();
+    const CHUNK_SIZE = 40 * 1024 * 1024;
+    const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+    const uploadId = Array.from(crypto.getRandomValues(new Uint8Array(6))).map(b => b.toString(16).padStart(2, '0')).join('');
+    const csrfVal = form.querySelector('input[name="csrf"]').value;
+    const dsName = nameIn.value.trim();
     const startedAt = Date.now();
+    let aborted = false;
+    let activeXhr = null;
 
     wrap.style.display = 'block';
     submitBtn.disabled = true;
@@ -2399,50 +4038,117 @@ function previewImg(src, title) {{
       }}
     }}
 
-    xhr.upload.onprogress = function(e) {{
-      if (!e.lengthComputable) return;
-      const pct = Math.min(100, Math.round((e.loaded / e.total) * 100));
-      const elapsed = Math.max(0.2, (Date.now() - startedAt) / 1000);
-      const speed = e.loaded / elapsed;
-      const eta = speed > 0 ? Math.max(0, Math.round((e.total - e.loaded) / speed)) : 0;
-      bar.style.width = pct + '%';
-      const detail = pct + '% · ' + fmtBytes(e.loaded) + ' / ' + fmtBytes(e.total) + ' · ' + fmtBytes(speed) + '/s' + (pct < 100 ? ' · ETA ' + eta + 's' : '');
-      stats.textContent = detail;
-      if (pct >= 100) stage.textContent = 'Analyzing zip structure…';
-      reportParent(pct, detail, false);
-    }};
-
-    xhr.onload = function() {{
-      reportParent(100, 'Complete', true);
-      if (xhr.status >= 200 && xhr.status < 300) {{
-        try {{
-          const data = JSON.parse(xhr.responseText);
-          if (data.redirect) {{ location.href = data.redirect; return; }}
-          if (data.error) {{ stage.textContent = 'Error: ' + data.error; submitBtn.disabled = false; return; }}
-        }} catch (e) {{}}
-      }}
-      stage.textContent = 'Upload failed (HTTP ' + xhr.status + ')';
-      submitBtn.disabled = false;
-    }};
-
-    xhr.onerror = function() {{
-      reportParent(0, 'Failed', true);
-      stage.textContent = 'Network error during upload.';
-      submitBtn.disabled = false;
-    }};
-
     cancelBtn.onclick = function() {{
-      xhr.abort();
+      aborted = true;
+      if (activeXhr) activeXhr.abort();
+      fetch((window.HUB_BASE || '') + '/datasets/upload-chunk?id=' + uploadId + '&abort=1', {{
+        method: 'POST',
+        headers: {{ 'X-CSRF-Token': csrfVal }},
+        credentials: 'same-origin'
+      }}).catch(() => {{}});
       reportParent(0, 'Cancelled', true);
       wrap.style.display = 'none';
       submitBtn.disabled = false;
     }};
 
-    xhr.open('POST', form.action, true);
-    xhr.setRequestHeader('Accept', 'application/json');
-    xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
-    xhr.send(fd);
+    function sendChunk(idx) {{
+      return new Promise((resolve, reject) => {{
+        const start = idx * CHUNK_SIZE;
+        const end = Math.min(file.size, start + CHUNK_SIZE);
+        const blob = file.slice(start, end);
+        const qs = new URLSearchParams({{
+          id: uploadId,
+          index: String(idx),
+          total: String(totalChunks),
+          filename: file.name,
+          name: dsName
+        }});
+        const xhr = new XMLHttpRequest();
+        activeXhr = xhr;
+        xhr.upload.onprogress = function(e) {{
+          const loadedTotal = start + (e.lengthComputable ? e.loaded : 0);
+          const pct = file.size > 0 ? Math.min(100, Math.round((loadedTotal / file.size) * 100)) : 100;
+          const elapsed = Math.max(0.2, (Date.now() - startedAt) / 1000);
+          const speed = loadedTotal / elapsed;
+          const eta = speed > 0 ? Math.max(0, Math.round((file.size - loadedTotal) / speed)) : 0;
+          bar.style.width = pct + '%';
+          const detail = pct + '% · ' + fmtBytes(loadedTotal) + ' / ' + fmtBytes(file.size) + ' · ' + fmtBytes(speed) + '/s' + (pct < 100 ? ' · ETA ' + eta + 's' : '');
+          stats.textContent = detail;
+          if (pct >= 100 && idx + 1 === totalChunks) stage.textContent = 'Analyzing zip structure…';
+          reportParent(pct, detail, false);
+        }};
+        xhr.onload = function() {{
+          if (xhr.status >= 200 && xhr.status < 300) {{
+            try {{
+              const d = JSON.parse(xhr.responseText);
+              if (d.error) return reject(new Error(d.error));
+              return resolve(d);
+            }} catch (e) {{
+              return reject(new Error('Invalid server response'));
+            }}
+          }}
+          reject(new Error('HTTP ' + xhr.status));
+        }};
+        xhr.onerror = function() {{ reject(new Error('Network error')); }};
+        xhr.onabort = function() {{ reject(new Error('Cancelled')); }};
+        xhr.open('POST', (window.HUB_BASE || '') + '/datasets/upload-chunk?' + qs.toString(), true);
+        xhr.setRequestHeader('Accept', 'application/json');
+        xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+        xhr.setRequestHeader('X-CSRF-Token', csrfVal);
+        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+        xhr.send(blob);
+      }});
+    }}
+
+    try {{
+      let lastResp = null;
+      for (let i = 0; i < totalChunks; i++) {{
+        if (aborted) return;
+        let attempt = 0;
+        while (true) {{
+          try {{
+            lastResp = await sendChunk(i);
+            break;
+          }} catch (err) {{
+            if (aborted || attempt >= 2) throw err;
+            attempt++;
+            await new Promise(r => setTimeout(r, 800 * attempt));
+          }}
+        }}
+      }}
+      reportParent(100, 'Complete', true);
+      if (lastResp && lastResp.redirect) {{
+        location.href = lastResp.redirect;
+        return;
+      }}
+      location.reload();
+    }} catch (err) {{
+      if (aborted) return;
+      reportParent(0, 'Failed', true);
+      stage.textContent = 'Upload failed: ' + (err.message || err);
+      submitBtn.disabled = false;
+    }}
   }});
+
+  window.discardStaged = async function(btn, relPath) {{
+    if (!confirm('Discard staged upload "' + relPath + '"?')) return;
+    btn.disabled = true;
+    const body = new URLSearchParams({{ csrf: {json.dumps(csrf)}, path: relPath }});
+    const r = await fetch((window.HUB_BASE || '') + '/files/delete', {{
+      method: 'POST',
+      headers: {{ 'Accept': 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' }},
+      body: body.toString(),
+      credentials: 'same-origin'
+    }});
+    const d = await r.json();
+    if (r.ok && !d.error) {{
+      const tr = btn.closest('tr');
+      if (tr) tr.remove();
+    }} else {{
+      alert(d.error || 'Discard failed');
+      btn.disabled = false;
+    }}
+  }};
 }})();
 </script>
 """
@@ -2493,6 +4199,120 @@ function previewImg(src, title) {{
         if self.wants_json():
             return self.send_json({"ok": True, "redirect": with_base(plan_loc)})
         self.redirect(plan_loc)
+
+    def _read_raw_chunk_body(self, max_bytes: int = 96 * 1024 * 1024) -> tuple[bytes | None, str | None]:
+        try:
+            length = int(self.headers.get("Content-Length", "-1"))
+        except ValueError:
+            length = -1
+        if length < 0 or length > max_bytes:
+            return None, "invalid chunk Content-Length"
+        buf = bytearray()
+        rem = length
+        while rem > 0:
+            piece = self.rfile.read(min(CHUNK, rem))
+            if not piece:
+                return None, "unexpected end of upload stream"
+            buf.extend(piece)
+            rem -= len(piece)
+        return bytes(buf), None
+
+    def dataset_upload_chunk(self, session: str):
+        query = parse_qs(urlsplit(self.path).query)
+        csrf_tok = self.headers.get("X-CSRF-Token") or query.get("csrf", [""])[0]
+        if not hmac.compare_digest(csrf_tok, csrf_for(session)):
+            return self.send_json({"error": "bad csrf token"}, 403)
+        upload_id = query.get("id", [""])[0]
+        if not re.fullmatch(r"[0-9a-f]{8,24}", upload_id):
+            return self.send_json({"error": "invalid upload id"}, 400)
+        if query.get("abort", [""])[0] == "1":
+            (UPLOAD_DIR / f".chunk-{upload_id}.part").unlink(missing_ok=True)
+            return self.send_json({"ok": True, "aborted": True})
+        try:
+            idx = int(query.get("index", ["0"])[0])
+            total = int(query.get("total", ["1"])[0])
+        except ValueError:
+            return self.send_json({"error": "invalid chunk index"}, 400)
+        filename = Path(query.get("filename", [""])[0].replace("\\", "/")).name
+        if not filename.lower().endswith(".zip"):
+            return self.send_json({"error": "Please select a .zip archive."}, 400)
+
+        data, err = self._read_raw_chunk_body()
+        if err is not None or data is None:
+            self.close_connection = True
+            return self.send_json({"error": err or "upload read error"}, 400)
+
+        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        if len(data) > shutil.disk_usage(UPLOAD_DIR).free:
+            return self.send_json({"error": "Not enough free disk space on /workspace"}, 507)
+
+        partial = UPLOAD_DIR / f".chunk-{upload_id}.part"
+        try:
+            mode = "wb" if idx == 0 else "ab"
+            with partial.open(mode) as fh:
+                fh.write(data)
+        except OSError as exc:
+            partial.unlink(missing_ok=True)
+            return self.send_json({"error": str(exc)}, 500)
+
+        if idx + 1 < total:
+            return self.send_json({"ok": True, "index": idx})
+
+        stem = datasets.sanitize_stem(Path(filename).stem)
+        final = UPLOAD_DIR / f"{upload_id[:8]}-{stem}.zip"
+        partial.replace(final)
+        name = query.get("name", [""])[0].strip() or stem
+        plan_loc = f"/datasets/plan?path={quote(rel_of(final))}&name={quote(name)}"
+        return self.send_json({"ok": True, "done": True, "redirect": with_base(plan_loc)})
+
+    def files_upload_chunk(self, session: str):
+        query = parse_qs(urlsplit(self.path).query)
+        csrf_tok = self.headers.get("X-CSRF-Token") or query.get("csrf", [""])[0]
+        if not hmac.compare_digest(csrf_tok, csrf_for(session)):
+            return self.send_json({"error": "bad csrf token"}, 403)
+        upload_id = query.get("id", [""])[0]
+        if not re.fullmatch(r"[0-9a-f]{8,24}", upload_id):
+            return self.send_json({"error": "invalid upload id"}, 400)
+        if query.get("abort", [""])[0] == "1":
+            (UPLOAD_DIR / f".fchunk-{upload_id}.part").unlink(missing_ok=True)
+            return self.send_json({"ok": True, "aborted": True})
+        try:
+            idx = int(query.get("index", ["0"])[0])
+            total = int(query.get("total", ["1"])[0])
+        except ValueError:
+            return self.send_json({"error": "invalid chunk index"}, 400)
+        dir_rel = query.get("dir", [""])[0]
+        dest_dir = resolve_rel(dir_rel)
+        if dest_dir is None or not dest_dir.is_dir():
+            return self.send_json({"error": "destination folder not found"}, 404)
+        raw_name = Path(query.get("filename", [""])[0].replace("\\", "/")).name
+        safe_name = re.sub(r"[\x00-\x1f/\\]+", "_", raw_name).strip()
+        if not safe_name or safe_name in (".", ".."):
+            return self.send_json({"error": "invalid filename"}, 400)
+
+        data, err = self._read_raw_chunk_body()
+        if err is not None or data is None:
+            self.close_connection = True
+            return self.send_json({"error": err or "upload read error"}, 400)
+        if len(data) > shutil.disk_usage(dest_dir).free:
+            return self.send_json({"error": "Not enough free disk space on /workspace"}, 507)
+
+        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        partial = UPLOAD_DIR / f".fchunk-{upload_id}.part"
+        try:
+            mode = "wb" if idx == 0 else "ab"
+            with partial.open(mode) as fh:
+                fh.write(data)
+        except OSError as exc:
+            partial.unlink(missing_ok=True)
+            return self.send_json({"error": str(exc)}, 500)
+
+        if idx + 1 < total:
+            return self.send_json({"ok": True, "index": idx})
+
+        final = dest_dir / safe_name
+        shutil.move(str(partial), str(final))
+        return self.send_json({"ok": True, "done": True, "path": rel_of(final)})
 
     def dataset_options(self, params: dict[str, str]) -> dict:
         rel = params.get("path", "")
@@ -2743,7 +4563,7 @@ function previewImg(src, title) {{
         rem_json = json.dumps(rem_details)
 
         remote_html = (
-            f'<div style="margin-top:8px;padding:10px;border:1px solid var(--border);border-radius:8px;background:#111117">'
+            f'<div style="margin-top:8px;padding:10px;border:1px solid var(--border);border-radius:8px;background:#0f0f0f">'
             f'<label class="inline"><input type="radio" name="dest" value="remote"{rem_checked}> Upload directly to cloud remote</label>'
             f'<div class="form-grid" style="margin-top:8px">'
             f'<div class="field"><span class="lbl">Remote</span><select name="remote" id="exp-remote">{remote_options}</select></div>'
@@ -2794,7 +4614,7 @@ function previewImg(src, title) {{
   {f'<ul style="margin:0 0 12px;padding-left:18px">{notes}</ul>' if notes else ''}
   <form method="post" action="/datasets/export">
     <input type="hidden" name="csrf" value="{csrf}">{hidden}
-    <div style="padding:10px;border:1px solid var(--border);border-radius:8px;background:#111117">
+    <div style="padding:10px;border:1px solid var(--border);border-radius:8px;background:#0f0f0f">
       <label class="inline"><input type="radio" name="dest" value="workspace"{ws_checked}> Save to pod volume (<code>{esc(ROOT / "exports" / (options["name"] + ".zip"))}</code>)</label>
     </div>
     {remote_html}

@@ -131,7 +131,7 @@ def apply_graphql_fields(gql_key: str, template_id: str, rest_body: dict, port_l
         "name": rest_body["name"],
         "imageName": rest_body["image"],
         "containerDiskInGb": rest_body.get("disk", state.get("containerDiskInGb") or 80),
-        "containerRegistryAuthId": rest_body.get("registry") or state.get("containerRegistryAuthId") or "",
+        "containerRegistryAuthId": "" if rest_body.get("public") else (rest_body.get("registry") or state.get("containerRegistryAuthId") or ""),
         "dockerArgs": state.get("dockerArgs") or "",
         "env": env_pairs,
         "ports": ",".join(ports_list),
@@ -296,7 +296,9 @@ def main():
             body["allowedCudaVersions"] = versions
             print(f"allowedCudaVersions: {', '.join(versions)}")
 
-    if registry_pref and not body.get("registry"):
+    if body.get("public"):
+        body.pop("registry", None)
+    elif registry_pref and not body.get("registry"):
         reg_id = resolve_registry_id(rest_key, registry_pref)
         if reg_id:
             body["registry"] = reg_id
@@ -306,6 +308,8 @@ def main():
 
     existing = find_template(rest_key, (body["name"],) + LEGACY_NAMES, target_id)
     if existing:
+        if body.get("public") and existing.get("registry") and gql_key:
+            apply_graphql_fields(gql_key, existing["id"], body, port_labels, readme)
         result = request("PATCH", f"/templates/{existing['id']}", rest_key, body)
         action = "updated"
     else:

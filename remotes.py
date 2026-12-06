@@ -21,6 +21,47 @@ from urllib.parse import parse_qs, urlsplit
 DEFAULT_SYNC_DIR = "ai-toolkit"
 DEFAULT_DIR_KEY = "aitk_default_dir"
 
+# Ephemeral / regenerable AI Toolkit cache & thumbnail folders/files inside datasets & runs
+DEFAULT_EXCLUDE_PATTERNS = (
+    ".thumbs/**",
+    "**/.thumbs/**",
+    ".tmp/**",
+    "**/.tmp/**",
+    "_latent_cache/**",
+    "**/_latent_cache/**",
+    "_t_e_cache/**",
+    "**/_t_e_cache/**",
+    "_text_embedding_cache/**",
+    "**/_text_embedding_cache/**",
+    "_clip_vision_cache/**",
+    "**/_clip_vision_cache/**",
+    "_controls/**",
+    "**/_controls/**",
+    "__pycache__/**",
+    "**/__pycache__/**",
+    ".aitk_size.*",
+    "**/.aitk_size.*",
+    ".DS_Store",
+    "**/.DS_Store",
+    "*.db-wal",
+    "**/*.db-wal",
+    "*.db-shm",
+    "**/*.db-shm",
+    "*.db-journal",
+    "**/*.db-journal",
+    "pid.txt",
+    "**/pid.txt",
+)
+
+# Transient multi-hundred-MB training optimizer resume state inside output/<run>/
+# (Checkpoints, samples/, config.yaml, .job_config.json, notes.md, and logs are always kept)
+RUN_BLOAT_EXCLUDE_PATTERNS = (
+    "optimizer.pt",
+    "**/optimizer.pt",
+    "optimizer_*.pt",
+    "**/optimizer_*.pt",
+)
+
 
 def rclone_bin() -> str:
     """Return the full path to the /workspace rclone binary so RunPod's /usr/bin/rclone overwrite cannot shadow it."""
@@ -173,13 +214,54 @@ def write_raw(text: str):
     tmp.replace(path)
 
 
+def exclude_flags(
+    skip_caches: bool = True,
+    skip_run_bloat: bool = False,
+    extra_excludes: str = "",
+) -> list[str]:
+    """Build rclone --exclude flags for AI Toolkit cache subfolders, run bloat, and user filters."""
+    flags: list[str] = []
+    seen: set[str] = set()
+
+    def add(pat: str):
+        p = pat.strip()
+        if p and p not in seen:
+            seen.add(p)
+            flags.extend(["--exclude", p])
+
+    if skip_caches:
+        for pat in DEFAULT_EXCLUDE_PATTERNS:
+            add(pat)
+    if skip_run_bloat:
+        for pat in RUN_BLOAT_EXCLUDE_PATTERNS:
+            add(pat)
+    for token in re.split(r"[\r\n,]+", extra_excludes or ""):
+        raw = token.strip()
+        if not raw:
+            continue
+        # Bare folder names like `_latent_cache` or `samples` exclude that directory at any depth
+        if "/" not in raw and "*" not in raw and "?" not in raw and "." not in raw:
+            add(f"{raw}/**")
+            add(f"**/{raw}/**")
+        elif raw.endswith("/"):
+            trimmed = raw.strip("/")
+            add(f"{trimmed}/**")
+            add(f"**/{trimmed}/**")
+        elif "/" not in raw and ("*" in raw or "." in raw):
+            add(raw)
+            add(f"**/{raw}")
+        else:
+            add(raw)
+    return flags
+
+
 def transfer_flags(remote: str) -> list[str]:
     """Per-backend rclone tuning flags for fast bulk dataset & checkpoint transfers."""
     kind = dict(remotes()).get(remote, "")
     if kind == "dropbox":
-        # Dropbox serializes namespace commits; batching 64 parallel upload sessions into one
-        # finish_batch commit speeds up small-file dataset syncs ~15-20x over rclone's default --transfers 4.
-        return ["--transfers", "64", "--checkers", "32", "--dropbox-batch-mode", "sync", "--dropbox-batch-size", "64", "--dropbox-chunk-size", "128M"]
+        # Dropbox enforces strict per-namespace write rate limits (~300s Retry-After lockouts when 64
+        # streams hammer one folder); 16 transfers + 32-item sync batches avoids 429 stalls cleanly.
+        return ["--transfers", "16", "--checkers", "16", "--dropbox-batch-mode", "sync", "--dropbox-batch-size", "32", "--dropbox-chunk-size", "128M"]
     if kind == "drive":
         # Google Drive caps file creation at ~2-3 files/s globally, so keep --transfers modest,
         # use large chunks for safetensors checkpoints, and use --fast-list to cut API calls.

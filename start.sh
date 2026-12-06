@@ -113,6 +113,11 @@ setup_hub_env() {
 
 echo "Pod Started"
 
+if [[ -f "${WORKSPACE:-/workspace}/.config/aitk-workspace/env.sh" ]]; then
+    # shellcheck disable=SC1091
+    source "${WORKSPACE:-/workspace}/.config/aitk-workspace/env.sh"
+fi
+
 normalize_preset_envs
 
 # rclone remotes and the rclone binary itself live on /workspace so RunPod's
