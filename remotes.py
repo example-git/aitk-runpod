@@ -39,7 +39,10 @@ S3_PROVIDERS = {
 
 
 def config_path() -> Path:
-    return Path(os.environ.get("RCLONE_CONFIG") or Path.home() / ".config/rclone/rclone.conf")
+    raw = os.environ.get("RCLONE_CONFIG", "").strip()
+    if raw and raw.lower() not in {"none", "null", "unset", "default", "<unset>", "<optional>", "<none>"}:
+        return Path(raw)
+    return Path.home() / ".config/rclone/rclone.conf"
 
 
 def _load() -> configparser.ConfigParser:

@@ -1,5 +1,12 @@
 {
   "minCudaVersion": "13.0",
+  "secretFallbacks": {
+    "HF_TOKEN": ["HF_TOKEN"],
+    "ACCESS_PASSWORD": ["ACCESS_PASSWORD", "Pass"],
+    "AITK_GIT_TOKEN": ["AITK_GIT_TOKEN", "gh"],
+    "WANDB_API_KEY": ["WANDB_API_KEY"],
+    "CIVITAI_API_TOKEN": ["CIVITAI_API_TOKEN"]
+  },
   "template": {
     "name": "AI Toolkit (aitk-runpod)",
     "image": "ghcr.io/example-git/aitk-runpod:latest",
@@ -18,11 +25,15 @@
       "22/tcp"
     ],
     "env": {
-      "ACCESS_PASSWORD": "",
+      "HF_TOKEN": "{{ RUNPOD_SECRET_HF_TOKEN }}",
+      "ACCESS_PASSWORD": "{{ RUNPOD_SECRET_ACCESS_PASSWORD }}",
+      "AITK_GIT_TOKEN": "{{ RUNPOD_SECRET_AITK_GIT_TOKEN }}",
+      "WANDB_API_KEY": "{{ RUNPOD_SECRET_WANDB_API_KEY }}",
+      "CIVITAI_API_TOKEN": "{{ RUNPOD_SECRET_CIVITAI_API_TOKEN }}",
       "AITK_UPDATE": "1",
-      "AITK_REPO": "",
-      "AITK_REF": "",
-      "AITK_GIT_TOKEN": ""
+      "AITK_REPO": "https://github.com/ostris/ai-toolkit.git",
+      "AITK_REF": "main",
+      "AITK_GIT_USER": "x-access-token"
     },
     "startJupyter": true,
     "startSsh": true

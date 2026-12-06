@@ -39,12 +39,23 @@ import remotes
 
 OAUTH = remotes.OAuthFlow()
 
+BLANK_PRESETS = {"", "none", "null", "unset", "<unset>", "<optional>", "<none>"}
+UNRESOLVED_SECRET_RE = re.compile(r"^\$?\{\{\s*(?:RUNPOD_SECRET_)?[A-Za-z0-9_.\-]+\s*\}\}$")
+
+
+def _clean_password() -> str:
+    raw = os.environ.get("ACCESS_PASSWORD", "").strip()
+    if raw.lower() in BLANK_PRESETS | {"auto", "random", "generate"} or UNRESOLVED_SECRET_RE.match(raw):
+        return ""
+    return raw
+
+
 ROOT = Path(os.environ.get("HUB_ROOT", "/workspace")).resolve()
 HOST = os.environ.get("HUB_HOST", "127.0.0.1")
 PORT = int(os.environ.get("HUB_PORT", "8686"))
 BASE_PATH = os.environ.get("HUB_BASE_PATH", "").rstrip("/")
-PASSWORD = os.environ.get("ACCESS_PASSWORD") or secrets.token_urlsafe(18)
-PASSWORD_GENERATED = os.environ.get("ACCESS_PASSWORD_GENERATED") == "1" or not os.environ.get("ACCESS_PASSWORD")
+PASSWORD = _clean_password() or secrets.token_urlsafe(18)
+PASSWORD_GENERATED = os.environ.get("ACCESS_PASSWORD_GENERATED") == "1" or not _clean_password()
 JOB_LOG_DIR = Path("/tmp/hub-jobs")
 UPLOAD_DIR = ROOT / ".uploads"
 

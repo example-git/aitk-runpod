@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """Create or update the RunPod pod template from runpod/template.json.
 
-  RUNPOD_API_KEY=... python3 runpod/sync_template.py [--image IMAGE] [--name NAME] [--dry-run]
+  python3 runpod/sync_template.py [--image IMAGE] [--name NAME] [--keep-missing-secrets] [--dry-run]
 
-The API key needs the templates:write scope, plus catalog:read when minCudaVersion is set.
-The template is matched by name: an existing template with that name is updated, otherwise one
-is created. minCudaVersion expands to every CUDA version >= it that RunPod currently offers for
-pods, because a template can only carry an exact allowedCudaVersions list.
+Reads RUNPOD_API_KEY (or RUNPOD_KEY) from the environment or .env.
+RunPod's account-wide secret syntax is `{{ RUNPOD_SECRET_name }}` (no `$`). Because RunPod fails pod
+deployment if a template references a secret name that does not exist in the account, sync_template.py
+checks GET /v2/account/secrets (when permitted) and maps each env var to the first matching secret in
+`secretFallbacks`, or falls back to a safe preset (`auto` / `none`) that the container treats as blank.
 """
 
 import argparse
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -20,7 +22,15 @@ from pathlib import Path
 
 API = "https://api.runpod.io/v2"
 CONFIG = Path(__file__).resolve().parent / "template.json"
-ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
+ENV_FILE = Path(__file__).resolve().parent / ".." / ".env"
+SECRET_REF_RE = re.compile(r"^\$?\{\{\s*RUNPOD_SECRET_([A-Za-z0-9_.\-]+)\s*\}\}$")
+SAFE_BLANKS = {
+    "ACCESS_PASSWORD": "auto",
+    "HF_TOKEN": "none",
+    "AITK_GIT_TOKEN": "none",
+    "WANDB_API_KEY": "none",
+    "CIVITAI_API_TOKEN": "none",
+}
 
 
 def load_dotenv(path: Path):
@@ -55,6 +65,48 @@ def request(method: str, path: str, key: str, body: dict | None = None, query: d
         sys.exit(f"{method} {path} failed: HTTP {exc.code}: {detail}")
 
 
+def account_secrets(key: str) -> set[str] | None:
+    req = urllib.request.Request(
+        API + "/account/secrets",
+        headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 403:
+            print("note: API key lacks account secrets read permission; keeping template secret refs verbatim")
+            return None
+        detail = exc.read().decode("utf-8", errors="replace")
+        sys.exit(f"GET /account/secrets failed: HTTP {exc.code}: {detail}")
+    return {s["name"] for s in data.get("secrets", []) if isinstance(s, dict) and s.get("name")}
+
+
+def resolve_secret_envs(env: dict[str, str], fallbacks: dict[str, list[str]], existing: set[str] | None, keep_missing: bool) -> dict[str, str]:
+    resolved = dict(env)
+    for var, val in list(resolved.items()):
+        match = SECRET_REF_RE.match(val.strip())
+        if not match:
+            continue
+        primary = match.group(1)
+        # normalize accidental ${{ RUNPOD_SECRET_foo }} to RunPod's {{ RUNPOD_SECRET_foo }}
+        resolved[var] = f"{{{{ RUNPOD_SECRET_{primary} }}}}"
+        if existing is None or keep_missing:
+            continue
+        candidates = fallbacks.get(var) or [primary]
+        if primary not in candidates:
+            candidates = [primary] + list(candidates)
+        chosen = next((c for c in candidates if c in existing), None)
+        if chosen:
+            resolved[var] = f"{{{{ RUNPOD_SECRET_{chosen} }}}}"
+            print(f"env {var} -> {{{{ RUNPOD_SECRET_{chosen} }}}}")
+        else:
+            fallback_val = SAFE_BLANKS.get(var, "none")
+            resolved[var] = fallback_val
+            print(f"env {var} -> {fallback_val!r} (secret {primary!r} not in RunPod account; prevents pod deploy failure)")
+    return resolved
+
+
 def version_key(version: str) -> tuple[int, ...]:
     return tuple(int(p) for p in version.split("."))
 
@@ -65,10 +117,7 @@ def cuda_versions(key: str, minimum: str) -> list[str] | None:
     )
     req = urllib.request.Request(
         url,
-        headers={
-            "Authorization": f"Bearer {key}",
-            "Accept": "application/json",
-        },
+        headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
     )
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
@@ -110,26 +159,32 @@ def main():
     parser.add_argument("--image", help="override the template image")
     parser.add_argument("--name", help="override the template name")
     parser.add_argument("--config", type=Path, default=CONFIG)
+    parser.add_argument("--keep-missing-secrets", action="store_true", help="keep {{ RUNPOD_SECRET_... }} even if the secret is not in the account")
     parser.add_argument("--dry-run", action="store_true", help="print the request body without calling the API")
     args = parser.parse_args()
 
     config = json.loads(args.config.read_text())
     body = dict(config["template"])
+    fallbacks = config.get("secretFallbacks") or {}
     if args.image:
         body["image"] = args.image
     if args.name:
         body["name"] = args.name
     minimum = config.get("minCudaVersion")
 
-    load_dotenv(ENV_FILE)
+    load_dotenv(ENV_FILE.resolve())
     key = (os.environ.get("RUNPOD_API_KEY") or os.environ.get("RUNPOD_KEY") or "").strip()
     if args.dry_run:
+        body["env"] = resolve_secret_envs(body.get("env") or {}, fallbacks, None, True)
         if minimum:
             body["allowedCudaVersions"] = f"<every RunPod pod CUDA version >= {minimum}>"
         print(json.dumps(body, indent=2))
         return
     if not key:
         sys.exit("RUNPOD_API_KEY is not set.")
+
+    secrets_in_account = account_secrets(key)
+    body["env"] = resolve_secret_envs(body.get("env") or {}, fallbacks, secrets_in_account, args.keep_missing_secrets)
 
     if minimum:
         versions = cuda_versions(key, minimum)

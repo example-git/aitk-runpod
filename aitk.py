@@ -22,7 +22,9 @@ Environment:
 import json
 import os
 import platform
+import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -60,11 +62,29 @@ def run(cmd: list[str], cwd: Path | None = None, env: dict | None = None, captur
 # ------------------------------------------------------------------ git
 
 
+BLANK_PRESETS = {"", "none", "null", "unset", "<unset>", "<optional>", "<none>"}
+UNRESOLVED_SECRET_RE = re.compile(r"^\$?\{\{\s*(?:RUNPOD_SECRET_)?[A-Za-z0-9_.\-]+\s*\}\}$")
+
+
+def clean_env_val(name: str, extra_blanks: tuple[str, ...] = ()) -> str:
+    val = os.environ.get(name, "").strip()
+    low = val.lower()
+    if low in BLANK_PRESETS or low in extra_blanks or UNRESOLVED_SECRET_RE.match(val):
+        return ""
+    return val
+
+
 def git_token() -> str:
-    token = os.environ.get("AITK_GIT_TOKEN", "")
+    token = clean_env_val("AITK_GIT_TOKEN")
     if not token and TOKEN_SECRET.is_file():
-        token = TOKEN_SECRET.read_text().strip()
+        raw = TOKEN_SECRET.read_text().strip()
+        if raw.lower() not in BLANK_PRESETS:
+            token = raw
     return token
+
+
+def git_user() -> str:
+    return clean_env_val("AITK_GIT_USER", ("default",)) or "x-access-token"
 
 
 def git(args: list[str], capture: bool = False) -> str:
@@ -76,7 +96,7 @@ def git(args: list[str], capture: bool = False) -> str:
     token = git_token()
     if token:
         env["AITK_GIT_TOKEN"] = token
-        env["AITK_GIT_USER"] = os.environ.get("AITK_GIT_USER") or "x-access-token"
+        env["AITK_GIT_USER"] = git_user()
         helper = '!f() { test "$1" = get || exit 0; echo "username=$AITK_GIT_USER"; echo "password=$AITK_GIT_TOKEN"; }; f'
         cmd += ["-c", f"credential.helper={helper}"]
     return run(cmd + args, env=env, capture=capture)
@@ -102,7 +122,7 @@ def remote_head(repo: str, ref: str) -> str | None:
     token = git_token()
     if token:
         env["AITK_GIT_TOKEN"] = token
-        env["AITK_GIT_USER"] = os.environ.get("AITK_GIT_USER") or "x-access-token"
+        env["AITK_GIT_USER"] = git_user()
         helper = '!f() { test "$1" = get || exit 0; echo "username=$AITK_GIT_USER"; echo "password=$AITK_GIT_TOKEN"; }; f'
         cmd += ["-c", f"credential.helper={helper}"]
     res = subprocess.run(
@@ -225,8 +245,8 @@ def clean_build_caches():
 
 
 def cmd_fetch():
-    repo = os.environ.get("AITK_REPO") or DEFAULT_REPO
-    ref = os.environ.get("AITK_REF") or DEFAULT_REF
+    repo = clean_env_val("AITK_REPO", ("default",)) or DEFAULT_REPO
+    ref = clean_env_val("AITK_REF", ("default",)) or DEFAULT_REF
     commit = checkout(repo, ref)
     write_source(repo, ref, commit)
 
@@ -239,15 +259,22 @@ def unlink_workspace_links():
 
 
 def cmd_update():
-    mode = os.environ.get("AITK_UPDATE", "1")
+    mode = clean_env_val("AITK_UPDATE") or "1"
     if mode not in ("0", "1"):
         die(f"AITK_UPDATE must be 0 or 1, got {mode!r}")
     baked = read_source()
     baked_repo = baked.get("repo") or DEFAULT_REPO
     baked_ref = baked.get("ref") or DEFAULT_REF
     baked_commit = baked.get("commit")
-    repo = os.environ.get("AITK_REPO", "").strip() or baked_repo
-    ref = os.environ.get("AITK_REF", "").strip() or baked_ref
+    raw_repo = clean_env_val("AITK_REPO", ("default",))
+    if raw_repo and normalize_repo(raw_repo) == normalize_repo(DEFAULT_REPO) and normalize_repo(baked_repo) != normalize_repo(DEFAULT_REPO):
+        # if image was built from a custom repo and template left default upstream preset, treat as blank unless explicitly intended
+        raw_repo = ""
+    raw_ref = clean_env_val("AITK_REF", ("default",))
+    if raw_ref == DEFAULT_REF and baked_ref != DEFAULT_REF:
+        raw_ref = ""
+    repo = raw_repo or baked_repo
+    ref = raw_ref or baked_ref
     repo_changed = normalize_repo(repo) != normalize_repo(baked_repo)
     ref_changed = ref != baked_ref
     overridden = repo_changed or ref_changed
@@ -304,6 +331,24 @@ def cmd_link_workspace():
     db_src.symlink_to(db_dst)
 
     run(["npx", "prisma", "db", "push", "--skip-generate"], cwd=AITK_DIR / "ui", env=manager_env())
+    hf_token = clean_env_val("HF_TOKEN")
+    if hf_token and db_dst.is_file():
+        try:
+            conn = sqlite3.connect(str(db_dst), timeout=5)
+            try:
+                cur = conn.execute("SELECT value FROM Settings WHERE key = 'HF_TOKEN'").fetchone()
+                if not cur or not (cur[0] or "").strip():
+                    conn.execute(
+                        "INSERT INTO Settings (key, value) VALUES ('HF_TOKEN', ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (hf_token,),
+                    )
+                    conn.commit()
+                    log("seeded HF_TOKEN into AI Toolkit settings")
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            log(f"note: could not seed HF_TOKEN into db: {exc}")
     log(f"persistent data at {base}")
 
 

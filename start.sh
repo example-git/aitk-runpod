@@ -5,6 +5,56 @@ set -e
 
 AITK=/opt/aitk/aitk.py
 
+# Strip template preset placeholders and unresolved {{ RUNPOD_SECRET_... }} / ${{ ... }} macros
+# so downstream services treat untouched fields as blank.
+is_preset_blank() {
+    local var="$1" val="${!1}"
+    local trimmed="${val#"${val%%[![:space:]]*}"}"
+    trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+    local low="${trimmed,,}"
+    case "$low" in
+        ""|"none"|"null"|"unset"|"<unset>"|"<optional>"|"<none>")
+            return 0
+            ;;
+    esac
+    if [[ "$trimmed" =~ ^\$?\{\{[[:space:]]*(RUNPOD_SECRET_)?[A-Za-z0-9_.\-]+[[:space:]]*\}\}$ ]]; then
+        return 0
+    fi
+    case "$var:$low" in
+        ACCESS_PASSWORD:auto|ACCESS_PASSWORD:random|ACCESS_PASSWORD:generate)
+            return 0
+            ;;
+        AITK_REPO:default|AITK_REPO:https://github.com/ostris/ai-toolkit.git|AITK_REPO:https://github.com/ostris/ai-toolkit)
+            return 0
+            ;;
+        AITK_REF:default|AITK_REF:main)
+            return 0
+            ;;
+        AITK_GIT_USER:default|AITK_GIT_USER:x-access-token)
+            return 0
+            ;;
+        AITK_GIT_TOKEN:ghp_*placeholder*|HF_TOKEN:hf_*placeholder*)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+normalize_preset_envs() {
+    local var
+    for var in ACCESS_PASSWORD AITK_REPO AITK_REF AITK_GIT_USER AITK_GIT_TOKEN HF_TOKEN HUGGING_FACE_HUB_TOKEN WANDB_API_KEY CIVITAI_API_TOKEN DATASETS_ROOT RCLONE_CONFIG; do
+        if is_preset_blank "$var"; then
+            unset "$var"
+        fi
+    done
+    # Mirror HF_TOKEN <-> HUGGING_FACE_HUB_TOKEN when set
+    if [[ -n "$HF_TOKEN" && -z "$HUGGING_FACE_HUB_TOKEN" ]]; then
+        export HUGGING_FACE_HUB_TOKEN="$HF_TOKEN"
+    elif [[ -n "$HUGGING_FACE_HUB_TOKEN" && -z "$HF_TOKEN" ]]; then
+        export HF_TOKEN="$HUGGING_FACE_HUB_TOKEN"
+    fi
+}
+
 setup_ssh() {
     echo "Setting up SSH..."
     mkdir -p ~/.ssh /run/sshd
@@ -42,7 +92,7 @@ export_env_vars() {
     : > /etc/rp_environment
     chmod 600 /etc/rp_environment
     while IFS='=' read -r name val; do
-        [[ "$name" =~ ^(RUNPOD_|PATH$|_=$|HF_|AI_TOOLKIT_|RCLONE_CONFIG$|CUDA_VERSION$|PYTORCH_VERSION$|AITK_DIR$|WORKSPACE$) ]] || continue
+        [[ "$name" =~ ^(RUNPOD_|PATH$|_=$|HF_|HUGGING_FACE_HUB_TOKEN$|WANDB_|CIVITAI_|AI_TOOLKIT_|RCLONE_CONFIG$|CUDA_VERSION$|PYTORCH_VERSION$|AITK_DIR$|WORKSPACE$) ]] || continue
         printf 'export %s=%q\n' "$name" "$val" >> /etc/rp_environment
     done < <(printenv)
     printf 'export PATH="%s/.venv/bin:$PATH"\n' "$AITK_DIR" >> /etc/rp_environment
@@ -62,6 +112,8 @@ setup_hub_env() {
 }
 
 echo "Pod Started"
+
+normalize_preset_envs
 
 # rclone remotes added on the hub's Remotes page live on the volume and survive restarts
 export RCLONE_CONFIG="${RCLONE_CONFIG:-$WORKSPACE/.config/rclone/rclone.conf}"

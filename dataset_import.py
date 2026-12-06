@@ -109,7 +109,7 @@ class ImportCancelled(Exception):
 def datasets_root() -> Path:
     """Same resolution as the toolkit UI: DATASETS_FOLDER setting, else <toolkit>/datasets."""
     override = os.environ.get("DATASETS_ROOT", "").strip()
-    if override:
+    if override and override.lower() not in {"none", "null", "unset", "default", "<unset>", "<optional>", "<none>"}:
         return Path(override).resolve()
     toolkit = Path(os.environ.get("AITK_DIR", "/app/ai-toolkit"))
     db = toolkit / "aitk_db.db"
