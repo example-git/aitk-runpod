@@ -33,6 +33,9 @@ jobs:
       image: ${{ steps.name.outputs.image }}
       sha_tag: ${{ steps.name.outputs.image }}:sha-${{ steps.name.outputs.short_sha }}
     steps:
+      - name: Remove preinstalled Android SDK (~12 GB, ~3s)
+        run: sudo rm -rf /usr/local/lib/android /opt/ghc
+
       - uses: actions/checkout@v4
 
       - name: Image name
@@ -69,8 +72,6 @@ jobs:
           provenance: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=min
           build-args: |
             CACHEBUST=${{ github.run_id }}-${{ github.run_attempt }}
             AITK_REPO=${{ inputs.aitk_repo }}
