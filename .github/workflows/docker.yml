@@ -33,12 +33,6 @@ jobs:
       image: ${{ steps.name.outputs.image }}
       sha_tag: ${{ steps.name.outputs.image }}:sha-${{ steps.name.outputs.short_sha }}
     steps:
-      - name: Free runner disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          sudo docker image prune --all --force
-          df -h /
-
       - uses: actions/checkout@v4
 
       - name: Image name
@@ -75,12 +69,14 @@ jobs:
           provenance: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
           build-args: |
             CACHEBUST=${{ github.run_id }}-${{ github.run_attempt }}
             AITK_REPO=${{ inputs.aitk_repo }}
             AITK_REF=${{ inputs.aitk_ref }}
           secrets: |
-            aitk_git_token=${{ secrets.AITK_GIT_TOKEN }}
+            ${{ secrets.AITK_GIT_TOKEN != '' && format('aitk_git_token={0}', secrets.AITK_GIT_TOKEN) || '' }}
 
   runpod-template:
     needs: build

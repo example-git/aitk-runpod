@@ -166,6 +166,18 @@ def install():
     run(["npm", "run", "build"], cwd=ui, env=env)
 
 
+def clean_build_caches():
+    """Remove non-mounted download/build caches so they are not baked into Docker layers."""
+    for d in [
+        AITK_DIR / ".uv" / "cache",
+        AITK_DIR / "ui" / ".next" / "cache",
+    ]:
+        if d.exists():
+            shutil.rmtree(d, ignore_errors=True)
+    for tmp in Path("/tmp").glob("aitk_*"):
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 # ------------------------------------------------------------------ commands
 
 
@@ -201,6 +213,7 @@ def cmd_update():
         write_source(repo, ref, commit)
         return
     install()
+    clean_build_caches()
     write_source(repo, ref, commit)
 
 
@@ -248,7 +261,7 @@ def cmd_launch():
 
 COMMANDS = {
     "fetch": cmd_fetch,
-    "install": install,
+    "install": lambda: (install(), clean_build_caches()),
     "update": cmd_update,
     "link-workspace": cmd_link_workspace,
     "launch": cmd_launch,

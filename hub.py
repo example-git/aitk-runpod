@@ -128,7 +128,12 @@ def rebase_html(body: str) -> str:
 
 def safe_next(value: str) -> str:
     """A same-origin path to return to after login, else the dashboard."""
-    if value.startswith("/") and not value.startswith("//") and "\\" not in value:
+    if (
+        value.startswith("/")
+        and not value.startswith("//")
+        and "\\" not in value
+        and value not in ("/favicon.ico", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png")
+    ):
         return value
     return "/"
 

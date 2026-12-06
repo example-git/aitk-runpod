@@ -9,13 +9,16 @@ setup_ssh() {
     echo "Setting up SSH..."
     mkdir -p ~/.ssh /run/sshd
     chmod 700 ~/.ssh
+    touch ~/.ssh/authorized_keys
+    chmod 600 ~/.ssh/authorized_keys
     if [[ -n "$PUBLIC_KEY" ]]; then
-        echo "$PUBLIC_KEY" >> ~/.ssh/authorized_keys
+        while IFS= read -r key; do
+            [[ -z "${key// /}" ]] && continue
+            grep -qxF "$key" ~/.ssh/authorized_keys 2>/dev/null || echo "$key" >> ~/.ssh/authorized_keys
+        done <<< "$PUBLIC_KEY"
     else
         echo "PUBLIC_KEY is empty: add an SSH key in RunPod settings, or keys in ~/.ssh/authorized_keys on the volume"
     fi
-    touch ~/.ssh/authorized_keys
-    chmod 600 ~/.ssh/authorized_keys
     ssh-keygen -A
     cat > /etc/ssh/sshd_config.d/aitk.conf <<'EOF'
 PermitRootLogin prohibit-password
@@ -39,10 +42,14 @@ EOF
 
 export_env_vars() {
     echo "Exporting environment variables..."
-    printenv | grep -E '^RUNPOD_|^PATH=|^_=|^HF_|^AI_TOOLKIT_|^RCLONE_CONFIG=|^CUDA_VERSION=|^PYTORCH_VERSION=|^AITK_DIR=|^WORKSPACE=' \
-        | awk -F = '{ print "export " $1 "=\"" $2 "\"" }' >> /etc/rp_environment
-    echo "export PATH=\"$AITK_DIR/.venv/bin:\$PATH\"" >> /etc/rp_environment
-    echo 'source /etc/rp_environment' >> ~/.bashrc
+    : > /etc/rp_environment
+    chmod 600 /etc/rp_environment
+    while IFS='=' read -r name val; do
+        [[ "$name" =~ ^(RUNPOD_|PATH$|_=$|HF_|AI_TOOLKIT_|RCLONE_CONFIG$|CUDA_VERSION$|PYTORCH_VERSION$|AITK_DIR$|WORKSPACE$) ]] || continue
+        printf 'export %s=%q\n' "$name" "$val" >> /etc/rp_environment
+    done < <(printenv)
+    printf 'export PATH="%s/.venv/bin:$PATH"\n' "$AITK_DIR" >> /etc/rp_environment
+    grep -qxF 'source /etc/rp_environment' ~/.bashrc 2>/dev/null || echo 'source /etc/rp_environment' >> ~/.bashrc
 }
 
 start_hub() {
@@ -89,9 +96,9 @@ start_nginx
 # the pod-scoped API key is only needed by the hub's pod controls
 unset RUNPOD_API_KEY
 
+python3 "$AITK" link-workspace
 python3 "$AITK" update
 unset AITK_GIT_TOKEN AITK_GIT_USER
-
 python3 "$AITK" link-workspace
 
 echo "Starting AI Toolkit UI..."

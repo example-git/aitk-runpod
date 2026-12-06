@@ -68,6 +68,7 @@ RUN --mount=type=secret,id=aitk_git_token \
 # The checkout's own manager installs the venv (torch, requirements, accelerators),
 # ffmpeg and UI deps; cache mounts keep rebuilds on the build host fast.
 RUN --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=cache,target=/root/.cache/pip \
     --mount=type=cache,target=/root/.npm \
     python3 /opt/aitk/aitk.py install
 
