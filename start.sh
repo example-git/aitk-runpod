@@ -92,7 +92,7 @@ export_env_vars() {
     : > /etc/rp_environment
     chmod 600 /etc/rp_environment
     while IFS='=' read -r name val; do
-        [[ "$name" =~ ^(RUNPOD_|PATH$|_=$|HF_|HUGGING_FACE_HUB_TOKEN$|WANDB_|CIVITAI_|AI_TOOLKIT_|RCLONE_CONFIG$|RCLONE_BIN$|CUDA_VERSION$|PYTORCH_VERSION$|AITK_DIR$|WORKSPACE$) ]] || continue
+        [[ "$name" =~ ^(RUNPOD_|PATH$|_=$|HF_|HUGGING_FACE_HUB_TOKEN$|WANDB_|CIVITAI_|AI_TOOLKIT_|RCLONE_CONFIG$|AITK_RCLONE_BIN$|CUDA_VERSION$|PYTORCH_VERSION$|AITK_DIR$|WORKSPACE$) ]] || continue
         printf 'export %s=%q\n' "$name" "$val" >> /etc/rp_environment
     done < <(printenv)
     printf 'export PATH="%s/.local/bin:%s/.venv/bin:$PATH"\n' "$WORKSPACE" "$AITK_DIR" >> /etc/rp_environment
@@ -118,7 +118,7 @@ normalize_preset_envs
 # rclone remotes and the rclone binary itself live on /workspace so RunPod's
 # host /usr/bin/rclone v1.58 bind-mount overwrite never touches us
 export RCLONE_CONFIG="${RCLONE_CONFIG:-$WORKSPACE/.config/rclone/rclone.conf}"
-export RCLONE_BIN="${RCLONE_BIN:-$WORKSPACE/.local/bin/rclone}"
+export AITK_RCLONE_BIN="${AITK_RCLONE_BIN:-$WORKSPACE/.local/bin/rclone}"
 export PATH="$WORKSPACE/.local/bin:$PATH"
 mkdir -p "$WORKSPACE" "$WORKSPACE/.local/bin" "$HF_HOME" "$(dirname "$RCLONE_CONFIG")"
 chmod 700 "$(dirname "$RCLONE_CONFIG")"

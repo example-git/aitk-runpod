@@ -24,7 +24,7 @@ DEFAULT_DIR_KEY = "aitk_default_dir"
 
 def rclone_bin() -> str:
     """Return the full path to the /workspace rclone binary so RunPod's /usr/bin/rclone overwrite cannot shadow it."""
-    env_bin = os.environ.get("RCLONE_BIN", "").strip()
+    env_bin = os.environ.get("AITK_RCLONE_BIN", "").strip()
     workspace_bin = str(Path(os.environ.get("WORKSPACE", "/workspace")) / ".local" / "bin" / "rclone")
     for candidate in (env_bin, workspace_bin, "/workspace/.local/bin/rclone", "/usr/local/bin/rclone", "/opt/rclone/rclone"):
         if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):

@@ -47,11 +47,12 @@ RUN curl -fsSL https://deb.nodesource.com/setup_24.x -o /tmp/nodesource_setup.sh
     apt-get clean && \
     rm -rf /var/lib/apt/lists/* /tmp/nodesource_setup.sh
 
-# Install rclone to /usr/local/bin/rclone (RunPod's container runtime bind-mounts an old
-# host /usr/bin/rclone v1.58 over /usr/bin/rclone at pod boot).
-ARG RCLONE_VERSION=v1.76.0
+# Install rclone to /usr/local/bin/rclone as an offline fallback for /workspace/.local/bin/rclone.
+# Note: do NOT name the build arg RCLONE_VERSION — rclone maps every RCLONE_<FLAG> env var to --<flag>
+# and treats RCLONE_VERSION as the boolean --version flag.
+ARG RCLONE_RELEASE=v1.76.0
 ARG RUNPODCTL_VERSION=v3.1.1
-RUN curl -fsSL "https://downloads.rclone.org/${RCLONE_VERSION}/rclone-${RCLONE_VERSION}-linux-amd64.zip" -o /tmp/rclone.zip && \
+RUN curl -fsSL "https://downloads.rclone.org/${RCLONE_RELEASE}/rclone-${RCLONE_RELEASE}-linux-amd64.zip" -o /tmp/rclone.zip && \
     unzip -qj /tmp/rclone.zip "*/rclone" -d /usr/local/bin && \
     chmod +x /usr/local/bin/rclone && \
     rm -f /tmp/rclone.zip && \

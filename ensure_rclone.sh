@@ -5,7 +5,7 @@ set -euo pipefail
 
 WORKSPACE_DIR="${WORKSPACE:-/workspace}"
 BIN_DIR="${WORKSPACE_DIR}/.local/bin"
-TARGET="${RCLONE_BIN:-${BIN_DIR}/rclone}"
+TARGET="${AITK_RCLONE_BIN:-${BIN_DIR}/rclone}"
 FALLBACK="/usr/local/bin/rclone"
 
 mkdir -p "$BIN_DIR"
