@@ -33,7 +33,11 @@ RUN apt-get update && apt-get install --no-install-recommends -y \
     zip \
     fuse3 \
     nginx \
+    supervisor \
     && rm -f /etc/nginx/sites-enabled/default \
+    && mkdir -p /run/sshd \
+    && chmod 0755 /run/sshd \
+    && (id -u sshd >/dev/null 2>&1 || useradd --system --home-dir /run/sshd --no-create-home --shell /usr/sbin/nologin sshd) \
     && ln -s /usr/bin/python3 /usr/bin/python \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
@@ -75,6 +79,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 COPY hub.py dataset_import.py dataset_export.py remotes.py pod.py /opt/hub/
 COPY nginx/aitk.conf /etc/nginx/conf.d/aitk.conf
 COPY nginx/dashboard.html /opt/dashboard/index.html
+COPY supervisord.conf /etc/supervisor/supervisord.conf
 COPY start.sh /start.sh
 RUN chmod +x /start.sh && nginx -t
 

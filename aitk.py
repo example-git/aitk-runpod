@@ -82,6 +82,48 @@ def git(args: list[str], capture: bool = False) -> str:
     return run(cmd + args, env=env, capture=capture)
 
 
+def normalize_repo(repo: str) -> str:
+    return repo.strip().rstrip("/").removesuffix(".git")
+
+
+def remote_head(repo: str, ref: str) -> str | None:
+    """Resolve the remote commit SHA for ref via ls-remote without downloading objects."""
+    AITK_DIR.mkdir(parents=True, exist_ok=True)
+    if not (AITK_DIR / ".git").is_dir():
+        git(["init", "-q"])
+        git(["remote", "add", "origin", repo])
+    else:
+        git(["remote", "set-url", "origin", repo])
+    if len(ref) == 40 and all(c in "0123456789abcdefABCDEF" for c in ref):
+        return ref.lower()
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    cmd = ["git", "-C", str(AITK_DIR), "-c", "credential.helper="]
+    token = git_token()
+    if token:
+        env["AITK_GIT_TOKEN"] = token
+        env["AITK_GIT_USER"] = os.environ.get("AITK_GIT_USER") or "x-access-token"
+        helper = '!f() { test "$1" = get || exit 0; echo "username=$AITK_GIT_USER"; echo "password=$AITK_GIT_TOKEN"; }; f'
+        cmd += ["-c", f"credential.helper={helper}"]
+    res = subprocess.run(
+        cmd + ["ls-remote", repo, ref, f"refs/heads/{ref}", f"refs/tags/{ref}", f"refs/tags/{ref}^{{}}"],
+        env=env,
+        check=False,
+        text=True,
+        stdout=subprocess.PIPE,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    sha = None
+    for line in res.stdout.strip().splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            sha = parts[0]
+            if parts[1].endswith("^{}") or parts[1] == f"refs/heads/{ref}":
+                return sha
+    return sha
+
+
 def checkout(repo: str, ref: str) -> str:
     AITK_DIR.mkdir(parents=True, exist_ok=True)
     if not (AITK_DIR / ".git").is_dir():
@@ -92,6 +134,7 @@ def checkout(repo: str, ref: str) -> str:
     log(f"fetching {repo} @ {ref}")
     git(["fetch", "--depth", "1", "--no-tags", "origin", ref])
     git(["checkout", "-q", "--force", "--detach", "FETCH_HEAD"])
+    git(["clean", "-fdq", "-e", ".venv", "-e", "venv", "-e", ".uv", "-e", ".ffmpeg", "-e", ".node", "-e", "ui/node_modules"])
     commit = git(["rev-parse", "HEAD"], capture=True)
     log(f"checked out {commit}")
     return commit
@@ -200,16 +243,30 @@ def cmd_update():
     if mode not in ("0", "1"):
         die(f"AITK_UPDATE must be 0 or 1, got {mode!r}")
     baked = read_source()
-    repo = os.environ.get("AITK_REPO") or baked.get("repo") or DEFAULT_REPO
-    ref = os.environ.get("AITK_REF") or baked.get("ref") or DEFAULT_REF
-    overridden = repo != baked.get("repo") or ref != baked.get("ref")
+    baked_repo = baked.get("repo") or DEFAULT_REPO
+    baked_ref = baked.get("ref") or DEFAULT_REF
+    baked_commit = baked.get("commit")
+    repo = os.environ.get("AITK_REPO", "").strip() or baked_repo
+    ref = os.environ.get("AITK_REF", "").strip() or baked_ref
+    repo_changed = normalize_repo(repo) != normalize_repo(baked_repo)
+    ref_changed = ref != baked_ref
+    overridden = repo_changed or ref_changed
     if mode == "0" and not overridden:
-        log(f"AITK_UPDATE=0, keeping {baked.get('repo')} @ {baked.get('commit')}")
+        log(f"AITK_UPDATE=0, keeping {baked_repo} @ {baked_commit}")
         return
+    remote_sha = remote_head(repo, ref)
+    if not repo_changed and baked_commit and remote_sha == baked_commit:
+        log(f"already at {repo} @ {ref} ({baked_commit[:7]}), skipping pull")
+        if ref_changed:
+            write_source(repo, ref, baked_commit)
+        return
+    log(
+        f"pulling {repo} @ {ref} (differs from preloaded {baked_repo} @ {baked_ref} {(baked_commit or '')[:7]})"
+    )
     unlink_workspace_links()
     commit = checkout(repo, ref)
-    if commit == baked.get("commit"):
-        log("already at that commit")
+    if not repo_changed and commit == baked_commit:
+        log("commit matches preloaded build")
         write_source(repo, ref, commit)
         return
     install()
@@ -252,11 +309,25 @@ def cmd_link_workspace():
 
 def cmd_launch():
     env = manager_env()
+    for secret_var in ("AITK_GIT_TOKEN", "AITK_GIT_USER", "RUNPOD_API_KEY", "ACCESS_PASSWORD", "ACCESS_PASSWORD_GENERATED"):
+        env.pop(secret_var, None)
     os.chdir(AITK_DIR / "ui")
     npm = shutil.which("npm", path=env.get("PATH"))
     if not npm:
         die("npm not found")
     os.execve(npm, [npm, "run", "start"], env)
+
+
+def cmd_boot_and_launch():
+    """First-start update + workspace relink + UI launch (run as a supervised service)."""
+    boot_marker = Path("/run/aitk-booted")
+    if not boot_marker.exists():
+        cmd_update()
+        cmd_link_workspace()
+        boot_marker.write_text("1\n")
+    else:
+        cmd_link_workspace()
+    cmd_launch()
 
 
 COMMANDS = {
@@ -265,6 +336,7 @@ COMMANDS = {
     "update": cmd_update,
     "link-workspace": cmd_link_workspace,
     "launch": cmd_launch,
+    "boot-and-launch": cmd_boot_and_launch,
 }
 
 

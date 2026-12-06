@@ -9,6 +9,10 @@ setup_ssh() {
     echo "Setting up SSH..."
     mkdir -p ~/.ssh /run/sshd
     chmod 700 ~/.ssh
+    chmod 0755 /run/sshd
+    if ! id -u sshd >/dev/null 2>&1; then
+        useradd --system --home-dir /run/sshd --no-create-home --shell /usr/sbin/nologin sshd
+    fi
     touch ~/.ssh/authorized_keys
     chmod 600 ~/.ssh/authorized_keys
     if [[ -n "$PUBLIC_KEY" ]]; then
@@ -27,13 +31,6 @@ KbdInteractiveAuthentication no
 PubkeyAuthentication yes
 EOF
     /usr/sbin/sshd -t
-    (
-        while true; do
-            /usr/sbin/sshd -D -e || true
-            echo "sshd exited, restarting in 2s"
-            sleep 2
-        done
-    ) &
     echo "SSH host keys:"
     for key in /etc/ssh/ssh_host_*_key.pub; do
         ssh-keygen -lf "$key"
@@ -52,33 +49,16 @@ export_env_vars() {
     grep -qxF 'source /etc/rp_environment' ~/.bashrc 2>/dev/null || echo 'source /etc/rp_environment' >> ~/.bashrc
 }
 
-start_hub() {
+setup_hub_env() {
     # one password for dashboard, toolkit and hub: ACCESS_PASSWORD, else RunPod's JUPYTER_PASSWORD, else random
     local password="${ACCESS_PASSWORD:-$JUPYTER_PASSWORD}" generated=0
     if [[ -z "$password" ]]; then
         password="$(openssl rand -base64 18 | tr -d '/+=')"
         generated=1
     fi
-    unset ACCESS_PASSWORD JUPYTER_PASSWORD
-    (
-        export ACCESS_PASSWORD="$password" ACCESS_PASSWORD_GENERATED="$generated"
-        export HUB_ROOT="${HUB_ROOT:-$WORKSPACE}" HUB_HOST=127.0.0.1 HUB_PORT=8686 HUB_BASE_PATH=/hub
-        while true; do
-            python3 -u /opt/hub/hub.py || true
-            echo "workspace hub exited, restarting in 2s"
-            sleep 2
-        done
-    ) &
-}
-
-start_nginx() {
-    (
-        while true; do
-            nginx -g 'daemon off;' || true
-            echo "nginx exited, restarting in 2s"
-            sleep 2
-        done
-    ) &
+    unset JUPYTER_PASSWORD
+    export ACCESS_PASSWORD="$password" ACCESS_PASSWORD_GENERATED="$generated"
+    export HUB_ROOT="${HUB_ROOT:-$WORKSPACE}" HUB_HOST=127.0.0.1 HUB_PORT=8686 HUB_BASE_PATH=/hub
 }
 
 echo "Pod Started"
@@ -87,19 +67,13 @@ echo "Pod Started"
 export RCLONE_CONFIG="${RCLONE_CONFIG:-$WORKSPACE/.config/rclone/rclone.conf}"
 mkdir -p "$WORKSPACE" "$HF_HOME" "$(dirname "$RCLONE_CONFIG")"
 chmod 700 "$(dirname "$RCLONE_CONFIG")"
+
 setup_ssh
 export_env_vars
+setup_hub_env
 
-# dashboard and hub come up first so files are reachable while the toolkit updates
-start_hub
-start_nginx
-# the pod-scoped API key is only needed by the hub's pod controls
-unset RUNPOD_API_KEY
-
-python3 "$AITK" link-workspace
-python3 "$AITK" update
-unset AITK_GIT_TOKEN AITK_GIT_USER
+# link persistent workspace directories immediately so the hub sees them while aitk updates on first start
 python3 "$AITK" link-workspace
 
-echo "Starting AI Toolkit UI..."
-exec python3 "$AITK" launch
+echo "Starting supervisord (sshd, hub, nginx, aitk)..."
+exec /usr/bin/supervisord -c /etc/supervisor/supervisord.conf
