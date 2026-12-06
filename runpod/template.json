@@ -1,14 +1,18 @@
 {
   "minCudaVersion": "13.0",
-  "secretFallbacks": {
-    "HF_TOKEN": ["HF_TOKEN"],
-    "ACCESS_PASSWORD": ["ACCESS_PASSWORD", "Pass"],
-    "AITK_GIT_TOKEN": ["AITK_GIT_TOKEN", "gh"],
-    "WANDB_API_KEY": ["WANDB_API_KEY"],
-    "CIVITAI_API_TOKEN": ["CIVITAI_API_TOKEN"]
-  },
+  "portLabels": [
+    {
+      "port": "8080",
+      "name": "AI Toolkit + Hub"
+    },
+    {
+      "port": "22",
+      "name": "SSH"
+    }
+  ],
+  "readme": "# AI Toolkit + Hub\n\nSingle-port RunPod environment (`8080`) hosting **AI Toolkit** alongside the **Workspace Hub** (file browser, zip/archive, dataset import/export, rclone cloud sync, and pod controls) behind one shared password.\n\n- **Password**: set `ACCESS_PASSWORD` (otherwise uses RunPod's generated `JUPYTER_PASSWORD` or generates a random password printed in the container logs).\n- **Tokens / Presets**: `none` and `auto` values are treated as unset inside the container. Replace with a literal token or `{{ RUNPOD_SECRET_name }}` when needed.\n",
   "template": {
-    "name": "AI Toolkit (aitk-runpod)",
+    "name": "AI Toolkit + Hub",
     "image": "ghcr.io/example-git/aitk-runpod:latest",
     "category": "NVIDIA",
     "public": false,
@@ -25,15 +29,15 @@
       "22/tcp"
     ],
     "env": {
-      "HF_TOKEN": "{{ RUNPOD_SECRET_HF_TOKEN }}",
-      "ACCESS_PASSWORD": "{{ RUNPOD_SECRET_ACCESS_PASSWORD }}",
-      "AITK_GIT_TOKEN": "{{ RUNPOD_SECRET_AITK_GIT_TOKEN }}",
-      "WANDB_API_KEY": "{{ RUNPOD_SECRET_WANDB_API_KEY }}",
-      "CIVITAI_API_TOKEN": "{{ RUNPOD_SECRET_CIVITAI_API_TOKEN }}",
+      "ACCESS_PASSWORD": "auto",
+      "HF_TOKEN": "none",
+      "WANDB_API_KEY": "none",
+      "CIVITAI_API_TOKEN": "none",
       "AITK_UPDATE": "1",
       "AITK_REPO": "https://github.com/ostris/ai-toolkit.git",
       "AITK_REF": "main",
-      "AITK_GIT_USER": "x-access-token"
+      "AITK_GIT_USER": "x-access-token",
+      "AITK_GIT_TOKEN": "none"
     },
     "startJupyter": true,
     "startSsh": true

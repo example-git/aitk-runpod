@@ -1,19 +1,17 @@
 #!/usr/bin/env python3
 """Create or update the RunPod pod template from runpod/template.json.
 
-  python3 runpod/sync_template.py [--image IMAGE] [--name NAME] [--keep-missing-secrets] [--dry-run]
+  python3 runpod/sync_template.py [--id ID] [--image IMAGE] [--name NAME] [--dry-run]
 
-Reads RUNPOD_API_KEY (or RUNPOD_KEY) from the environment or .env.
-RunPod's account-wide secret syntax is `{{ RUNPOD_SECRET_name }}` (no `$`). Because RunPod fails pod
-deployment if a template references a secret name that does not exist in the account, sync_template.py
-checks GET /v2/account/secrets (when permitted) and maps each env var to the first matching secret in
-`secretFallbacks`, or falls back to a safe preset (`auto` / `none`) that the container treats as blank.
+Reads RUNPOD_API_KEY / RUNPOD_KEY (REST v2) and optional RUNPOD_GRAPHQL_KEY (GraphQL) from
+the environment or .env. Creates/updates the template over REST v2 (including allowedCudaVersions),
+and when a GraphQL key is available, applies `portLabels` (`portsConfig`) and `readme` via GraphQL's
+`saveTemplate` (followed by a REST v2 PATCH so REST-only fields like `allowedCudaVersions` stay intact).
 """
 
 import argparse
 import json
 import os
-import re
 import sys
 import urllib.error
 import urllib.parse
@@ -21,16 +19,10 @@ import urllib.request
 from pathlib import Path
 
 API = "https://api.runpod.io/v2"
+GRAPHQL_URL = "https://api.runpod.io/graphql"
 CONFIG = Path(__file__).resolve().parent / "template.json"
-ENV_FILE = Path(__file__).resolve().parent / ".." / ".env"
-SECRET_REF_RE = re.compile(r"^\$?\{\{\s*RUNPOD_SECRET_([A-Za-z0-9_.\-]+)\s*\}\}$")
-SAFE_BLANKS = {
-    "ACCESS_PASSWORD": "auto",
-    "HF_TOKEN": "none",
-    "AITK_GIT_TOKEN": "none",
-    "WANDB_API_KEY": "none",
-    "CIVITAI_API_TOKEN": "none",
-}
+ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
+LEGACY_NAMES = ("AI Toolkit (aitk-runpod)",)
 
 
 def load_dotenv(path: Path):
@@ -52,11 +44,16 @@ def request(method: str, path: str, key: str, body: dict | None = None, query: d
     if query:
         url += "?" + urllib.parse.urlencode(query, doseq=True)
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(url, data=data, method=method, headers={
-        "Authorization": f"Bearer {key}",
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-    })
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method=method,
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+    )
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
             return json.loads(resp.read() or b"null")
@@ -65,46 +62,108 @@ def request(method: str, path: str, key: str, body: dict | None = None, query: d
         sys.exit(f"{method} {path} failed: HTTP {exc.code}: {detail}")
 
 
-def account_secrets(key: str) -> set[str] | None:
+def graphql(key: str, query: str, variables: dict | None = None) -> dict:
+    payload = json.dumps({"query": query, "variables": variables or {}}).encode()
     req = urllib.request.Request(
-        API + "/account/secrets",
-        headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
+        GRAPHQL_URL,
+        data=payload,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            "User-Agent": "runpodctl/aitk-runpod",
+        },
     )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read() or b"{}")
-    except urllib.error.HTTPError as exc:
-        if exc.code == 403:
-            print("note: API key lacks account secrets read permission; keeping template secret refs verbatim")
-            return None
-        detail = exc.read().decode("utf-8", errors="replace")
-        sys.exit(f"GET /account/secrets failed: HTTP {exc.code}: {detail}")
-    return {s["name"] for s in data.get("secrets", []) if isinstance(s, dict) and s.get("name")}
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        data = json.loads(resp.read() or b"{}")
+    if data.get("errors"):
+        raise RuntimeError(data["errors"][0].get("message") or str(data["errors"]))
+    return data.get("data") or {}
 
 
-def resolve_secret_envs(env: dict[str, str], fallbacks: dict[str, list[str]], existing: set[str] | None, keep_missing: bool) -> dict[str, str]:
-    resolved = dict(env)
-    for var, val in list(resolved.items()):
-        match = SECRET_REF_RE.match(val.strip())
-        if not match:
-            continue
-        primary = match.group(1)
-        # normalize accidental ${{ RUNPOD_SECRET_foo }} to RunPod's {{ RUNPOD_SECRET_foo }}
-        resolved[var] = f"{{{{ RUNPOD_SECRET_{primary} }}}}"
-        if existing is None or keep_missing:
-            continue
-        candidates = fallbacks.get(var) or [primary]
-        if primary not in candidates:
-            candidates = [primary] + list(candidates)
-        chosen = next((c for c in candidates if c in existing), None)
-        if chosen:
-            resolved[var] = f"{{{{ RUNPOD_SECRET_{chosen} }}}}"
-            print(f"env {var} -> {{{{ RUNPOD_SECRET_{chosen} }}}}")
-        else:
-            fallback_val = SAFE_BLANKS.get(var, "none")
-            resolved[var] = fallback_val
-            print(f"env {var} -> {fallback_val!r} (secret {primary!r} not in RunPod account; prevents pod deploy failure)")
-    return resolved
+def apply_graphql_fields(gql_key: str, template_id: str, rest_body: dict, port_labels: list[dict], readme: str):
+    state_data = graphql(
+        gql_key,
+        """
+        query GetTemplateForPortLabels {
+          myself {
+            podTemplates {
+              id
+              name
+              imageName
+              dockerArgs
+              env { key value }
+              ports
+              volumeMountPath
+              volumeInGb
+              containerDiskInGb
+              containerRegistryAuthId
+              startJupyter
+              startSsh
+              startScript
+              isServerless
+              isPublic
+              readme
+              advancedStart
+              category
+              portsConfig { port name }
+            }
+          }
+        }
+        """,
+    )
+    templates = (state_data.get("myself") or {}).get("podTemplates") or []
+    state = next((t for t in templates if t.get("id") == template_id), None)
+    if state is None:
+        raise RuntimeError(f"template {template_id} not found via GraphQL")
+
+    env_map = rest_body.get("env") or {}
+    env_pairs = [{"key": k, "value": env_map[k]} for k in sorted(env_map)]
+    mounts = (rest_body.get("mounts") or {}).get("persistent") or {}
+    ports_list = rest_body.get("ports") or []
+    normalized_labels = [
+        {"port": str(item["port"]).split("/")[0].strip(), "name": item["name"].strip()}
+        for item in port_labels
+    ]
+
+    save_input = {
+        "id": template_id,
+        "name": rest_body["name"],
+        "imageName": rest_body["image"],
+        "containerDiskInGb": rest_body.get("disk", state.get("containerDiskInGb") or 80),
+        "containerRegistryAuthId": rest_body.get("registry") or state.get("containerRegistryAuthId") or "",
+        "dockerArgs": state.get("dockerArgs") or "",
+        "env": env_pairs,
+        "ports": ",".join(ports_list),
+        "portsConfig": normalized_labels,
+        "volumeInGb": mounts.get("size", state.get("volumeInGb") or 0),
+        "isPublic": bool(rest_body.get("public", False)),
+        "isServerless": bool(rest_body.get("serverless", False)),
+        "startJupyter": bool(rest_body.get("startJupyter", True)),
+        "startSsh": bool(rest_body.get("startSsh", True)),
+        "advancedStart": bool(state.get("advancedStart", False)),
+        "readme": readme if readme != "" else (state.get("readme") or ""),
+    }
+    vol_path = mounts.get("path") or state.get("volumeMountPath") or ""
+    if vol_path:
+        save_input["volumeMountPath"] = vol_path
+    if state.get("startScript"):
+        save_input["startScript"] = state["startScript"]
+    category = rest_body.get("category") or state.get("category") or ""
+    if category:
+        save_input["category"] = category
+
+    graphql(
+        gql_key,
+        """
+        mutation UpdateTemplatePortLabels($input: SaveTemplateInput) {
+          saveTemplate(input: $input) {
+            id
+          }
+        }
+        """,
+        {"input": save_input},
+    )
 
 
 def version_key(version: str) -> tuple[int, ...]:
@@ -138,67 +197,93 @@ def cuda_versions(key: str, minimum: str) -> list[str] | None:
     return sorted(found, key=version_key)
 
 
-def find_template(key: str, name: str) -> dict | None:
+def find_template(key: str, names: tuple[str, ...], explicit_id: str | None = None) -> dict | None:
     cursor = None
+    all_templates: list[dict] = []
     while True:
         query = {"limit": 1000}
         if cursor:
             query["cursor"] = cursor
         page = request("GET", "/templates", key, query=query)
-        for template in page.get("templates", []):
-            if template.get("name") == name:
-                return template
+        all_templates.extend(page.get("templates", []))
         pagination = page.get("pagination") or {}
         if not pagination.get("hasNextPage"):
-            return None
+            break
         cursor = pagination.get("nextCursor")
+    if explicit_id:
+        return next((t for t in all_templates if t.get("id") == explicit_id), None)
+    for candidate_name in names:
+        found = next((t for t in all_templates if t.get("name") == candidate_name), None)
+        if found:
+            return found
+    return None
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--id", help="explicit template ID to update")
     parser.add_argument("--image", help="override the template image")
     parser.add_argument("--name", help="override the template name")
     parser.add_argument("--config", type=Path, default=CONFIG)
-    parser.add_argument("--keep-missing-secrets", action="store_true", help="keep {{ RUNPOD_SECRET_... }} even if the secret is not in the account")
     parser.add_argument("--dry-run", action="store_true", help="print the request body without calling the API")
     args = parser.parse_args()
 
     config = json.loads(args.config.read_text())
     body = dict(config["template"])
-    fallbacks = config.get("secretFallbacks") or {}
+    port_labels = config.get("portLabels") or []
+    readme = config.get("readme") or ""
     if args.image:
         body["image"] = args.image
     if args.name:
         body["name"] = args.name
     minimum = config.get("minCudaVersion")
 
-    load_dotenv(ENV_FILE.resolve())
-    key = (os.environ.get("RUNPOD_API_KEY") or os.environ.get("RUNPOD_KEY") or "").strip()
-    if args.dry_run:
-        body["env"] = resolve_secret_envs(body.get("env") or {}, fallbacks, None, True)
-        if minimum:
-            body["allowedCudaVersions"] = f"<every RunPod pod CUDA version >= {minimum}>"
-        print(json.dumps(body, indent=2))
-        return
-    if not key:
-        sys.exit("RUNPOD_API_KEY is not set.")
+    load_dotenv(ENV_FILE)
+    rest_key = (os.environ.get("RUNPOD_API_KEY") or os.environ.get("RUNPOD_KEY") or "").strip()
+    gql_key = (os.environ.get("RUNPOD_GRAPHQL_KEY") or rest_key).strip()
 
-    secrets_in_account = account_secrets(key)
-    body["env"] = resolve_secret_envs(body.get("env") or {}, fallbacks, secrets_in_account, args.keep_missing_secrets)
+    if args.dry_run:
+        preview = dict(body)
+        if minimum:
+            preview["allowedCudaVersions"] = f"<every RunPod pod CUDA version >= {minimum}>"
+        if port_labels:
+            preview["portsConfig (GraphQL)"] = port_labels
+        print(json.dumps(preview, indent=2))
+        return
+    if not rest_key:
+        sys.exit("RUNPOD_API_KEY (or RUNPOD_KEY) is not set.")
 
     if minimum:
-        versions = cuda_versions(key, minimum)
+        versions = cuda_versions(rest_key, minimum)
         if versions:
             body["allowedCudaVersions"] = versions
             print(f"allowedCudaVersions: {', '.join(versions)}")
 
-    existing = find_template(key, body["name"])
+    existing = find_template(rest_key, (body["name"],) + LEGACY_NAMES, args.id)
     if existing:
-        result = request("PATCH", f"/templates/{existing['id']}", key, body)
-        print(f"updated template {result['id']} ({result['name']}) -> {result['image']}")
+        result = request("PATCH", f"/templates/{existing['id']}", rest_key, body)
+        action = "updated"
     else:
-        result = request("POST", "/templates", key, body)
-        print(f"created template {result['id']} ({result['name']}) -> {result['image']}")
+        result = request("POST", "/templates", rest_key, body)
+        action = "created"
+
+    if (port_labels or readme) and gql_key:
+        try:
+            apply_graphql_fields(gql_key, result["id"], body, port_labels, readme)
+            label_summary = ", ".join(f"{p['port']}={p['name']}" for p in port_labels)
+            print(f"portLabels: {label_summary}")
+            # Re-apply REST v2 fields in case GraphQL saveTemplate cleared v2-only fields (allowedCudaVersions)
+            if "allowedCudaVersions" in body:
+                result = request(
+                    "PATCH",
+                    f"/templates/{result['id']}",
+                    rest_key,
+                    {"allowedCudaVersions": body["allowedCudaVersions"]},
+                )
+        except (urllib.error.HTTPError, RuntimeError) as exc:
+            print(f"warning: could not set GraphQL port labels / readme: {exc}", file=sys.stderr)
+
+    print(f"{action} template {result['id']} ({result['name']}) -> {result['image']}")
 
 
 if __name__ == "__main__":

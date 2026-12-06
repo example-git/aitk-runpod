@@ -29,14 +29,14 @@ The toolkit's own `manager/` installs the venv, torch, requirements, accelerator
 
 ## RunPod template
 
-`runpod/template.json` is the default pod template (RunPod REST API v2 body): 80 GB container disk, 200 GB volume at `/workspace`, ports `8080/http` and `22/tcp`, SSH keys injected, and `allowedCudaVersions` filled with every RunPod pod CUDA version >= `minCudaVersion` (13.0, needed by the cu130 wheels).
+`runpod/template.json` defines the **AI Toolkit + Hub** pod template: 80 GB container disk, 200 GB volume at `/workspace`, ports `8080/http` (`AI Toolkit + Hub`) and `22/tcp` (`SSH`), non-blank preset defaults (`auto` / `none`, which the container treats as unset), SSH keys injected, and `allowedCudaVersions` filled with every RunPod pod CUDA version >= `minCudaVersion` (13.0, needed by the cu130 wheels).
 
 ```
-RUNPOD_API_KEY=... python3 runpod/sync_template.py               # create or update by name
-python3 runpod/sync_template.py --dry-run --image ghcr.io/...    # print the request body
+python3 runpod/sync_template.py               # create or update locally using .env (RUNPOD_KEY + optional RUNPOD_GRAPHQL_KEY)
+python3 runpod/sync_template.py --dry-run     # print the request body
 ```
 
-The key needs `templates:write` and `catalog:read`. With a `RUNPOD_API_KEY` repository secret, the workflow updates the template to the new `sha-<commit>` image after each `main`/tag build, so new pods never start from a stale cached `latest`.
+The REST key needs `templates:write` and `catalog:read`; when `RUNPOD_GRAPHQL_KEY` is also present in `.env`, `sync_template.py` sets port labels (`portsConfig`) and the template README via RunPod's GraphQL `saveTemplate`.
 
 ## Access
 
