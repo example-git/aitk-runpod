@@ -197,6 +197,28 @@ def cuda_versions(key: str, minimum: str) -> list[str] | None:
     return sorted(found, key=version_key)
 
 
+def resolve_registry_id(key: str, name_or_id: str) -> str | None:
+    req = urllib.request.Request(
+        API + "/registries",
+        headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 403:
+            print("note: API key lacks registries:read; skipping registry credential lookup")
+            return None
+        detail = exc.read().decode("utf-8", errors="replace")
+        sys.exit(f"GET /registries failed: HTTP {exc.code}: {detail}")
+    regs = data.get("registries") or []
+    for candidate in (name_or_id, name_or_id.split(".")[0]):
+        found = next((r for r in regs if r.get("id") == candidate or r.get("name") == candidate), None)
+        if found:
+            return found["id"]
+    return None
+
+
 def find_template(key: str, names: tuple[str, ...], explicit_id: str | None = None) -> dict | None:
     cursor = None
     all_templates: list[dict] = []
@@ -224,6 +246,7 @@ def main():
     parser.add_argument("--id", help="explicit template ID to update")
     parser.add_argument("--image", help="override the template image")
     parser.add_argument("--name", help="override the template name")
+    parser.add_argument("--registry", help="registry credential name or ID (overrides registryAuthName)")
     parser.add_argument("--config", type=Path, default=CONFIG)
     parser.add_argument("--dry-run", action="store_true", help="print the request body without calling the API")
     args = parser.parse_args()
@@ -232,6 +255,13 @@ def main():
     body = dict(config["template"])
     port_labels = config.get("portLabels") or []
     readme = config.get("readme") or ""
+    readme_file = config.get("readmeFile") or ""
+    if readme_file:
+        readme_path = (args.config.resolve().parent / readme_file).resolve()
+        if not readme_path.is_file():
+            sys.exit(f"readmeFile not found: {readme_path}")
+        readme = readme_path.read_text(encoding="utf-8")
+    registry_pref = (args.registry if args.registry is not None else config.get("registryAuthName") or "").strip()
     if args.image:
         body["image"] = args.image
     if args.name:
@@ -248,6 +278,8 @@ def main():
             preview["allowedCudaVersions"] = f"<every RunPod pod CUDA version >= {minimum}>"
         if port_labels:
             preview["portsConfig (GraphQL)"] = port_labels
+        if readme:
+            preview["readme (GraphQL)"] = f"<{len(readme)} chars from {readme_file or 'inline'}>"
         print(json.dumps(preview, indent=2))
         return
     if not rest_key:
@@ -258,6 +290,14 @@ def main():
         if versions:
             body["allowedCudaVersions"] = versions
             print(f"allowedCudaVersions: {', '.join(versions)}")
+
+    if registry_pref and not body.get("registry"):
+        reg_id = resolve_registry_id(rest_key, registry_pref)
+        if reg_id:
+            body["registry"] = reg_id
+            print(f"registry: {registry_pref} -> {reg_id}")
+        else:
+            print(f"note: no container registry credential matching {registry_pref!r} found; leaving public pull")
 
     existing = find_template(rest_key, (body["name"],) + LEGACY_NAMES, args.id)
     if existing:
@@ -270,8 +310,11 @@ def main():
     if (port_labels or readme) and gql_key:
         try:
             apply_graphql_fields(gql_key, result["id"], body, port_labels, readme)
-            label_summary = ", ".join(f"{p['port']}={p['name']}" for p in port_labels)
-            print(f"portLabels: {label_summary}")
+            if port_labels:
+                label_summary = ", ".join(f"{p['port']}={p['name']}" for p in port_labels)
+                print(f"portLabels: {label_summary}")
+            if readme:
+                print(f"readme: {len(readme)} chars ({readme_file or 'inline'})")
             # Re-apply REST v2 fields in case GraphQL saveTemplate cleared v2-only fields (allowedCudaVersions)
             if "allowedCudaVersions" in body:
                 result = request(

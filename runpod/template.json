@@ -1,5 +1,7 @@
 {
   "minCudaVersion": "13.0",
+  "registryAuthName": "ghcr.io",
+  "readmeFile": "TEMPLATE_README.md",
   "portLabels": [
     {
       "port": "8080",
@@ -10,7 +12,6 @@
       "name": "SSH"
     }
   ],
-  "readme": "# AI Toolkit + Hub\n\nSingle-port RunPod environment (`8080`) hosting **AI Toolkit** alongside the **Workspace Hub** (file browser, zip/archive, dataset import/export, rclone cloud sync, and pod controls) behind one shared password.\n\n- **Password**: set `ACCESS_PASSWORD` (otherwise uses RunPod's generated `JUPYTER_PASSWORD` or generates a random password printed in the container logs).\n- **Tokens / Presets**: `none` and `auto` values are treated as unset inside the container. Replace with a literal token or `{{ RUNPOD_SECRET_name }}` when needed.\n",
   "template": {
     "name": "AI Toolkit + Hub",
     "image": "ghcr.io/example-git/aitk-runpod:latest",
