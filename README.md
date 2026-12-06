@@ -29,14 +29,15 @@ The toolkit's own `manager/` installs the venv, torch, requirements, accelerator
 
 ## RunPod template
 
-`runpod/template.json` defines the **AI Toolkit + Hub** pod template: 80 GB container disk, 200 GB volume at `/workspace`, ports `8080/http` (`AI Toolkit + Hub`) and `22/tcp` (`SSH`), non-blank preset defaults (`auto` / `none`, which the container treats as unset), SSH keys injected, and `allowedCudaVersions` filled with every RunPod pod CUDA version >= `minCudaVersion` (13.0, needed by the cu130 wheels).
+`runpod/template.json` defines the **AI Toolkit LoRA Trainer and Cloud Sync Hub CUDA 13** pod template: 80 GB container disk, 200 GB volume at `/workspace`, ports `8080/http` (`AI Toolkit and Workspace Hub`) and `22/tcp` (`SSH`), non-blank preset defaults (`auto` / `none`, which the container treats as unset), SSH keys injected, and `allowedCudaVersions` filled with every RunPod pod CUDA version >= `minCudaVersion` (13.0, needed by the cu130 wheels).
 
 ```
-python3 runpod/sync_template.py               # create or update locally using .env (RUNPOD_KEY + optional RUNPOD_GRAPHQL_KEY)
+python3 runpod/sync_template.py               # full sync when RUNPOD_GRAPHQL_KEY is in .env, else REST v2 fields only
+python3 runpod/sync_template.py --rest-only   # force REST v2 PATCH only (preserves existing port labels & readme)
 python3 runpod/sync_template.py --dry-run     # print the request body
 ```
 
-The REST key needs `templates:write` and `catalog:read`; when `RUNPOD_GRAPHQL_KEY` is also present in `.env`, `sync_template.py` sets port labels (`portsConfig`) and the template README via RunPod's GraphQL `saveTemplate`.
+Without `RUNPOD_GRAPHQL_KEY` (e.g. on a CI runner with only a scoped `templates:write` REST key), `sync_template.py` strictly uses the normal `PATCH /v2/templates/{id}` path to update REST fields without touching GraphQL or clearing existing port labels/README.
 
 ## Access
 

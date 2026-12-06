@@ -3,10 +3,10 @@
 
   python3 runpod/sync_template.py [--id ID] [--image IMAGE] [--name NAME] [--dry-run]
 
-Reads RUNPOD_API_KEY / RUNPOD_KEY (REST v2) and optional RUNPOD_GRAPHQL_KEY (GraphQL) from
-the environment or .env. Creates/updates the template over REST v2 (including allowedCudaVersions),
-and when a GraphQL key is available, applies `portLabels` (`portsConfig`) and `readme` via GraphQL's
-`saveTemplate` (followed by a REST v2 PATCH so REST-only fields like `allowedCudaVersions` stay intact).
+Reads RUNPOD_API_KEY / RUNPOD_KEY (scoped REST v2 key) from the environment or .env, and only uses
+GraphQL when RUNPOD_GRAPHQL_KEY is explicitly set (and --rest-only is not passed). Without
+RUNPOD_GRAPHQL_KEY (for example in CI or with a scoped REST-only key), it strictly updates REST v2
+fields via POST/PATCH /v2/templates and skips GraphQL fields (`portLabels` / `readme`) cleanly.
 """
 
 import argparse
@@ -22,7 +22,7 @@ API = "https://api.runpod.io/v2"
 GRAPHQL_URL = "https://api.runpod.io/graphql"
 CONFIG = Path(__file__).resolve().parent / "template.json"
 ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
-LEGACY_NAMES = ("AI Toolkit (aitk-runpod)",)
+LEGACY_NAMES = ("AI Toolkit with Sync Hub", "AI Toolkit + Hub", "AI Toolkit (aitk-runpod)")
 
 
 def load_dotenv(path: Path):
@@ -247,12 +247,14 @@ def main():
     parser.add_argument("--image", help="override the template image")
     parser.add_argument("--name", help="override the template name")
     parser.add_argument("--registry", help="registry credential name or ID (overrides registryAuthName)")
+    parser.add_argument("--rest-only", action="store_true", help="update REST v2 fields only; skip GraphQL portLabels and readme")
     parser.add_argument("--config", type=Path, default=CONFIG)
     parser.add_argument("--dry-run", action="store_true", help="print the request body without calling the API")
     args = parser.parse_args()
 
     config = json.loads(args.config.read_text())
     body = dict(config["template"])
+    target_id = (args.id or os.environ.get("RUNPOD_TEMPLATE_ID") or config.get("templateId") or "").strip() or None
     port_labels = config.get("portLabels") or []
     readme = config.get("readme") or ""
     readme_file = config.get("readmeFile") or ""
@@ -270,16 +272,19 @@ def main():
 
     load_dotenv(ENV_FILE)
     rest_key = (os.environ.get("RUNPOD_API_KEY") or os.environ.get("RUNPOD_KEY") or "").strip()
-    gql_key = (os.environ.get("RUNPOD_GRAPHQL_KEY") or rest_key).strip()
+    # Never fall back to rest_key for GraphQL: GraphQL requires an unscoped/legacy key, whereas
+    # automated runners should only carry a scoped REST v2 key and stick to the normal PATCH path.
+    gql_key = "" if args.rest_only else os.environ.get("RUNPOD_GRAPHQL_KEY", "").strip()
 
     if args.dry_run:
         preview = dict(body)
         if minimum:
             preview["allowedCudaVersions"] = f"<every RunPod pod CUDA version >= {minimum}>"
-        if port_labels:
-            preview["portsConfig (GraphQL)"] = port_labels
-        if readme:
-            preview["readme (GraphQL)"] = f"<{len(readme)} chars from {readme_file or 'inline'}>"
+        if gql_key:
+            if port_labels:
+                preview["portsConfig (GraphQL)"] = port_labels
+            if readme:
+                preview["readme (GraphQL)"] = f"<{len(readme)} chars from {readme_file or 'inline'}>"
         print(json.dumps(preview, indent=2))
         return
     if not rest_key:
@@ -299,7 +304,7 @@ def main():
         else:
             print(f"note: no container registry credential matching {registry_pref!r} found; leaving public pull")
 
-    existing = find_template(rest_key, (body["name"],) + LEGACY_NAMES, args.id)
+    existing = find_template(rest_key, (body["name"],) + LEGACY_NAMES, target_id)
     if existing:
         result = request("PATCH", f"/templates/{existing['id']}", rest_key, body)
         action = "updated"
@@ -307,24 +312,27 @@ def main():
         result = request("POST", "/templates", rest_key, body)
         action = "created"
 
-    if (port_labels or readme) and gql_key:
-        try:
-            apply_graphql_fields(gql_key, result["id"], body, port_labels, readme)
-            if port_labels:
-                label_summary = ", ".join(f"{p['port']}={p['name']}" for p in port_labels)
-                print(f"portLabels: {label_summary}")
-            if readme:
-                print(f"readme: {len(readme)} chars ({readme_file or 'inline'})")
-            # Re-apply REST v2 fields in case GraphQL saveTemplate cleared v2-only fields (allowedCudaVersions)
-            if "allowedCudaVersions" in body:
-                result = request(
-                    "PATCH",
-                    f"/templates/{result['id']}",
-                    rest_key,
-                    {"allowedCudaVersions": body["allowedCudaVersions"]},
-                )
-        except (urllib.error.HTTPError, RuntimeError) as exc:
-            print(f"warning: could not set GraphQL port labels / readme: {exc}", file=sys.stderr)
+    if port_labels or readme:
+        if gql_key:
+            try:
+                apply_graphql_fields(gql_key, result["id"], body, port_labels, readme)
+                if port_labels:
+                    label_summary = ", ".join(f"{p['port']}={p['name']}" for p in port_labels)
+                    print(f"portLabels: {label_summary}")
+                if readme:
+                    print(f"readme: {len(readme)} chars ({readme_file or 'inline'})")
+                # Re-apply REST v2 fields in case GraphQL saveTemplate cleared v2-only fields (allowedCudaVersions)
+                if "allowedCudaVersions" in body:
+                    result = request(
+                        "PATCH",
+                        f"/templates/{result['id']}",
+                        rest_key,
+                        {"allowedCudaVersions": body["allowedCudaVersions"]},
+                    )
+            except (urllib.error.HTTPError, RuntimeError) as exc:
+                print(f"warning: could not set GraphQL port labels / readme: {exc}", file=sys.stderr)
+        else:
+            print("note: RUNPOD_GRAPHQL_KEY not set; updated REST v2 fields only (existing port labels and readme preserved)")
 
     print(f"{action} template {result['id']} ({result['name']}) -> {result['image']}")
 

@@ -1,12 +1,12 @@
-# AI Toolkit + Hub
+# AI Toolkit LoRA Trainer and Cloud Sync Hub CUDA 13
 
-Single-port RunPod environment (`8080`) hosting **AI Toolkit** alongside the **Workspace Hub** behind one shared password. No models are preloaded; Hugging Face downloads, datasets, configs, and training runs persist on `/workspace`.
+Single-port RunPod environment (`8080`) hosting **Ostris AI Toolkit** (Flux, Wan, Qwen, LTX, MiniMax, SDXL LoRA and fine-tuning trainer) alongside the **Workspace Hub** behind one shared password. No models are preloaded; Hugging Face downloads, datasets, configs, and training runs persist on `/workspace`.
 
 ## Ports
 
 | Port | Label | Description |
 | --- | --- | --- |
-| `8080` (`http`) | **AI Toolkit + Hub** | Dashboard at `/`, AI Toolkit UI at `/dashboard`, Workspace Hub at `/hub/` |
+| `8080` (`http`) | **AI Toolkit and Workspace Hub** | Dashboard at `/`, AI Toolkit UI at `/dashboard`, Workspace Hub at `/hub/` |
 | `22` (`tcp`) | **SSH** | Key-only SSH (`PUBLIC_KEY`) with `supervisorctl` service management |
 
 ## Authentication
